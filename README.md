@@ -1,0 +1,45 @@
+# bona-ai-common
+
+My Claude Code skills, packaged as one plugin. The repo is both a marketplace (`bona-ai-common`) and the plugin it lists (`bona`), so every skill is called as `/bona:<name>`.
+
+## Install
+
+```sh
+claude plugin marketplace add vicotrbb/bona-ai-common
+claude plugin install bona@bona-ai-common
+```
+
+Restart Claude Code. To update later: `claude plugin marketplace update bona-ai-common`, then `claude plugin update bona@bona-ai-common`.
+
+## Skills
+
+| Skill | Does |
+|-------|------|
+| `/bona:rust` | Loads itself on any Rust work. Ten rules that always apply, twenty reference files read on demand (ownership to embedded to production), and a script that detects the project, recommends crates, checks them live on crates.io, scaffolds a project and runs the checks. |
+
+## The Rust skill
+
+```
+skills/rust/
+  SKILL.md              the ten rules, the routing table, the workflow
+  data/handbook.json    source of truth: 186 rules, 105 anti-patterns, 280 crates
+  references/*.md       generated from the data, one file per topic
+  assets/lints.toml     the rules clippy can enforce, ready to paste into Cargo.toml
+  scripts/rust.py       detect, recommend, crate, new, check, selftest
+  scripts/build.py      regenerates references/ from the data
+```
+
+To change a rule or a crate verdict, edit `data/handbook.json`, then run:
+
+```sh
+python3 skills/rust/scripts/build.py --check   # rewrites references/, parses every Rust sample
+python3 skills/rust/scripts/rust.py selftest
+```
+
+The scripts need Python 3.11 or newer and nothing else. `rust.py crate` is the only command that uses the network: it sends crate names to crates.io and osv.dev.
+
+The content comes from a research run in December 2026 (20 research agents, 20 fact-checkers). Crate verdicts go stale, which is why `rust.py crate` checks them live.
+
+## Adding a skill
+
+Create `skills/<name>/SKILL.md` with `name` and `description` in the front matter, add a row to the table above, and raise `version` in `.claude-plugin/plugin.json`.

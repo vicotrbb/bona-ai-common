@@ -1,0 +1,37 @@
+# Rules the compiler can enforce, so nobody has to remember them.
+# Paste into Cargo.toml. In a workspace use [workspace.lints.*] and `lints.workspace = true` per member.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[lints.clippy]
+# Errors: no silent panics or discarded failures outside tests.
+unwrap_used = "warn"
+map_err_ignore = "warn"
+let_underscore_must_use = "warn"
+let_underscore_future = "deny"
+# Async: never hold a lock or a RefCell borrow across an await.
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+large_futures = "warn"
+unused_async = "warn"
+# Unsafe: every block states why it is sound.
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+mem_forget = "warn"
+# Ownership: each clone and shared pointer has a reason.
+redundant_clone = "warn"
+clone_on_ref_ptr = "warn"
+needless_pass_by_value = "warn"
+rc_mutex = "warn"
+# Numbers: no silent truncation or sign loss.
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+cast_lossless = "warn"
+float_cmp = "warn"
+# Leftovers that should not ship.
+dbg_macro = "warn"
+todo = "warn"
+exit = "warn"

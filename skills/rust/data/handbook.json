@@ -1,0 +1,4693 @@
+{
+ "chapters": [
+  {
+   "id": "ownership",
+   "title": "Ownership and borrowing",
+   "short": "Ownership",
+   "group": "The language",
+   "thesis": "Decide who owns each value before you write the code. Most fights with the borrow checker are an ownership question you have not answered yet.",
+   "intro": [
+    "Take a `Vec<Order>` in a web handler. Something has to own it: the handler, a cache, or a background task. Once you pick, the signatures write themselves. Functions that only look take `&[Order]`. The struct that keeps it holds `Vec<Order>`. Nothing needs a lifetime annotation.",
+    "So the rule is short. Borrow in parameters, own in structs and return values, and when two things really must share, pick the weakest sharing tool that works."
+   ],
+   "decider": "pointer",
+   "principles": [
+    [
+     "Ownership is a design decision.",
+     "Pick the owner first, then write signatures. Compiler errors after that point at real design problems."
+    ],
+    [
+     "Borrow in parameters, own in structs.",
+     "A borrowed parameter accepts more callers. An owned field keeps lifetime parameters from spreading through every type that touches it."
+    ],
+    [
+     "Every clone, `Arc` and lock is a cost you chose.",
+     "Each is fine with a reason. A clone added only to quiet the compiler hides the question instead of answering it."
+    ],
+    [
+     "Link with indices when data has cycles.",
+     "Graphs, trees with parent links and entity stores work best as a `Vec` or `slotmap` plus keys. Keys are `Copy`, carry no lifetime and cannot leak."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Take `&str`, `&[T]` and `&T` in parameters, never `&String`, `&Vec<T>` or `&Box<T>`.",
+     "why": "The borrowed form accepts literals, slices and owned values alike, and it removes one pointer hop. Clippy flags the other form as `ptr_arg`.",
+     "bad": "fn shout(name: &String) -> String { name.to_uppercase() }\n// shout(\"ferris\") does not compile",
+     "good": "fn shout(name: &str) -> String { name.to_uppercase() }\n// accepts &String, &str and literals"
+    },
+    {
+     "rule": "Own long-lived data in structs. Give a struct a lifetime only when it is a short-lived view.",
+     "why": "A reference field forces a lifetime parameter on every type that contains the struct. A parser over an input buffer earns that. Application state does not.",
+     "bad": "struct App<'a> {\n    config: &'a Config,\n    cache: &'a Cache,\n}",
+     "good": "struct App {\n    config: Arc<Config>, // shared, owned\n    cache: Cache,\n}\n\nstruct Tokens<'src> { src: &'src str } // a view: fine"
+    },
+    {
+     "rule": "Restructure the borrow before you reach for `.clone()`.",
+     "why": "Most borrow errors come from one borrow covering too much of `self`. Borrow the fields separately, shorten the scope, or move the value out with `mem::take`.",
+     "bad": "for item in self.items.clone() { // copies the whole Vec\n    self.total += item.price;\n}",
+     "good": "for item in &self.items {       // borrows one field\n    self.total += item.price;   // mutates another: allowed\n}\n\nlet old = std::mem::take(&mut self.buffer); // move out, leave empty"
+    },
+    {
+     "rule": "Return `Cow` when a function usually passes its input through unchanged.",
+     "why": "`Cow` borrows on the common path and allocates only on the path that edits. Callers who need a `String` call `.into_owned()`.",
+     "good": "use std::borrow::Cow;\n\nfn expand_tabs(s: &str) -> Cow<'_, str> {\n    if s.contains('\\t') {\n        Cow::Owned(s.replace('\\t', \"    \"))\n    } else {\n        Cow::Borrowed(s)\n    }\n}"
+    },
+    {
+     "rule": "Store graph nodes in an arena and link them by key.",
+     "why": "`Rc<RefCell<Node>>` with parent pointers leaks on cycles and turns borrow mistakes into run-time panics. Generational keys also reject a key whose node was deleted.",
+     "bad": "struct Node {\n    parent: Option<Rc<RefCell<Node>>>,\n    children: Vec<Rc<RefCell<Node>>>,\n}",
+     "good": "slotmap::new_key_type! { struct NodeId; }\n\nstruct Node {\n    parent: Option<NodeId>,\n    children: Vec<NodeId>,\n}\nlet mut nodes: SlotMap<NodeId, Node> = SlotMap::with_key();"
+    },
+    {
+     "rule": "Keep lock guards for a few lines, and never across an `.await` or a blocking call.",
+     "why": "A guard held across an await stalls every task that wants the lock, and with a std `Mutex` it often will not compile at all. Copy out what you need, then drop the guard.",
+     "bad": "let mut state = shared.lock().unwrap();\nlet fresh = fetch_remote().await; // lock held while waiting\nstate.apply(fresh);",
+     "good": "let fresh = fetch_remote().await;\nshared.lock().unwrap().apply(fresh); // guard lives one statement"
+    },
+    {
+     "rule": "Use `LazyLock` and `OnceLock` from std for globals.",
+     "why": "`LazyLock` (Rust 1.80) replaces `lazy_static!` when the initialiser is fixed. `OnceLock` (1.70) fits when the value is set later from inputs. New code needs neither `lazy_static` nor `once_cell`.",
+     "good": "use std::sync::LazyLock;\n\nstatic WORD: LazyLock<Regex> =\n    LazyLock::new(|| Regex::new(r\"\\w+\").expect(\"valid regex\"));"
+    },
+    {
+     "rule": "If you take two locks, always take them in the same order.",
+     "why": "Two threads that lock A then B, and B then A, will deadlock eventually. Write the order down next to the fields, or merge the two into one lock."
+    }
+   ],
+   "anti": [
+    [
+     "Clone to satisfy the borrow checker",
+     "Creates a second copy that silently drifts from the first, and hides an ownership problem.",
+     "Narrow the borrow, split the struct, or pass ownership by value."
+    ],
+    [
+     "`Rc<RefCell<T>>` everywhere",
+     "Moves borrow checking to run time, where a mistake is a panic.",
+     "One owner plus `&mut`, or an arena with keys. Use `Weak` for back-links if you must use `Rc`."
+    ],
+    [
+     "`Arc<Mutex<T>>` as the default for shared state",
+     "Every access becomes a lock, and lock scopes grow until one crosses an await.",
+     "Give the state to one task and send it messages. Lock only what is truly shared."
+    ],
+    [
+     "Self-referential structs built with raw pointers",
+     "Moving the struct leaves the pointer dangling. No stable language feature makes this safe.",
+     "Store an index or a `Range` into the owned buffer."
+    ],
+    [
+     "Calling `.lock().unwrap()` without a poisoning policy",
+     "A panic in one thread then cascades into every thread that touches the lock.",
+     "Decide per lock: propagate the panic on purpose, recover with `into_inner`, or use `parking_lot`, which has no poisoning."
+    ]
+   ],
+   "decisions": [
+    [
+     "`Rc` or `Arc`?",
+     "`Rc` on one thread, `Arc` as soon as the value crosses a thread or a spawned task. The compiler tells you when you guessed wrong."
+    ],
+    [
+     "`Cell` or `RefCell`?",
+     "`Cell` for small `Copy` values: it cannot panic. `RefCell` for everything else on one thread."
+    ],
+    [
+     "std `Mutex` or `parking_lot`?",
+     "std by default. Move to `parking_lot` when a profile shows contention or you want no poisoning."
+    ],
+    [
+     "Clone or `Cow`?",
+     "`Cow` when most calls only read. A plain clone when you always edit."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "slotmap",
+     "v": "default",
+     "use": "Generational arena for graphs, trees and entity stores."
+    },
+    {
+     "name": "parking_lot",
+     "v": "alt",
+     "use": "Smaller, faster `Mutex` and `RwLock` without poisoning."
+    },
+    {
+     "name": "arc-swap",
+     "v": "alt",
+     "use": "Lock-free reads of a value that is replaced now and then, such as config."
+    },
+    {
+     "name": "dashmap",
+     "v": "alt",
+     "use": "Concurrent hash map.",
+     "note": "Easy to deadlock if you hold a reference while calling back into the map."
+    },
+    {
+     "name": "smallvec",
+     "v": "niche",
+     "use": "A `Vec` that keeps a few items inline. Measure before adopting."
+    },
+    {
+     "name": "dhat",
+     "v": "niche",
+     "use": "Heap profiler that shows which clones and allocations are hot."
+    },
+    {
+     "name": "once_cell",
+     "v": "niche",
+     "use": "Lazy cells from before std had them.",
+     "note": "Still maintained. Prefer std in new code."
+    },
+    {
+     "name": "lazy_static",
+     "v": "avoid",
+     "use": "Old lazy statics.",
+     "note": "Replaced by `std::sync::LazyLock`."
+    },
+    {
+     "name": "generational-arena",
+     "v": "avoid",
+     "use": "Older arena crate.",
+     "note": "No release since 2023. Use `slotmap`."
+    }
+   ]
+  },
+  {
+   "id": "types",
+   "title": "Types and API design",
+   "short": "Types and APIs",
+   "group": "The language",
+   "thesis": "The type system is the cheapest reviewer you will ever have. Put each rule about your data into a type, and the compiler checks it on every build, forever.",
+   "intro": [
+    "An email address stored as a `String` has to be checked everywhere it is used, and one day someone forgets. An `Email` type with a private field and a constructor that can fail is checked once. After that, holding an `Email` is the proof.",
+    "That move has a name: parse, don't validate. The rest of this chapter is the same idea applied to flags, states, call order and public APIs."
+   ],
+   "principles": [
+    [
+     "Make illegal states unrepresentable.",
+     "If a combination of values should never exist, shape the type so it cannot be written down."
+    ],
+    [
+     "Every public item is a promise.",
+     "Callers will depend on anything you expose. Keep the surface small and plan for change from the first release."
+    ],
+    [
+     "Static dispatch by default.",
+     "Generics and `impl Trait` cost nothing at run time. Keep `dyn Trait` for the places that need a mixed collection or a plugin point."
+    ],
+    [
+     "The signature should say what the call means.",
+     "A reader should understand `resize(img, Fit::Cover)` without opening the docs."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Wrap values that share a representation but differ in meaning in a newtype.",
+     "why": "The compiler then refuses to swap a `UserId` for an `OrderId`. A type alias does not help, because an alias is the same type.",
+     "bad": "fn transfer(from: u64, to: u64, cents: u64) { /* ... */ }\ntransfer(amount, alice, bob); // compiles, moves the wrong money",
+     "good": "struct AccountId(u64);\nstruct Cents(u64);\n\nfn transfer(from: AccountId, to: AccountId, amount: Cents) { /* ... */ }"
+    },
+    {
+     "rule": "Parse, don't validate: private field, fallible constructor.",
+     "why": "A public field lets anyone build an invalid value. With a private field the check runs once, at the edge, and every function downstream can rely on it.",
+     "good": "pub struct Email(String);\n\nimpl Email {\n    pub fn parse(s: &str) -> Result<Self, EmailError> {\n        if s.contains('@') { Ok(Self(s.to_owned())) } else { Err(EmailError) }\n    }\n    pub fn as_str(&self) -> &str { &self.0 }\n}"
+    },
+    {
+     "rule": "Model states as an enum that carries only the data valid in each state.",
+     "why": "A struct with `Option` fields and a status flag allows combinations that make no sense. An enum makes the compiler handle every real case and no fake ones.",
+     "bad": "struct Connection {\n    state: State,\n    socket: Option<TcpStream>,   // Some only when connected?\n    retry_at: Option<Instant>,   // Some only when waiting?\n}",
+     "good": "enum Connection {\n    Idle,\n    Connected { socket: TcpStream },\n    Waiting { retry_at: Instant },\n}"
+    },
+    {
+     "rule": "Replace `bool` parameters with enums.",
+     "why": "`connect(\"db\", true, false)` tells the reader nothing, and two bools are easy to swap. An enum names the choice and can grow a third option later.",
+     "bad": "render(page, true, false);",
+     "good": "render(page, Theme::Dark, Toolbar::Hidden);"
+    },
+    {
+     "rule": "Use typestate when calling things in the wrong order is a real bug.",
+     "why": "Each state is a zero-sized marker type, so `send()` exists only on a request that has a URL. Keep this for small, fixed sets of states. If the state depends on data, return a `Result` instead.",
+     "good": "struct Request<S> { url: Option<Url>, _s: PhantomData<S> }\nstruct NoUrl; struct Ready;\n\nimpl Request<NoUrl> { fn url(self, u: Url) -> Request<Ready> { /* ... */ } }\nimpl Request<Ready> { fn send(self) -> Response { /* ... */ } }\n// Request::new().send() does not compile"
+    },
+    {
+     "rule": "Give a type with many optional settings a builder, and fail only in `build()`.",
+     "why": "A builder lets you add settings later without breaking callers. Setters that return `Result` add noise and cannot check settings against each other."
+    },
+    {
+     "rule": "Use an enum, not `dyn Trait`, when you know every implementation.",
+     "why": "A closed set as an enum needs no boxing, keeps dispatch visible and lets `match` check that you handled every case. `dyn` is for sets that others extend."
+    },
+    {
+     "rule": "Mark public enums and structs `#[non_exhaustive]`, and seal traits only you should implement.",
+     "why": "Adding a variant to a public enum breaks every exhaustive `match` downstream. Adding a required method to an open trait breaks every implementor. Both attributes buy you room to grow.",
+     "good": "#[non_exhaustive]\npub enum Error { NotFound, Timeout }\n\nmod private { pub trait Sealed {} }\npub trait Backend: private::Sealed { /* only this crate can implement */ }"
+    },
+    {
+     "rule": "Derive the common traits on public types, and do not repeat derive bounds on the struct.",
+     "why": "Users expect `Debug`, `Clone`, `PartialEq` and `Default` where they make sense, and they cannot add them for you. A bound like `struct W<T: Clone>` forces every user to meet it. Put bounds on the `impl` that needs them."
+    },
+    {
+     "rule": "Run `cargo-semver-checks` in CI for every published library.",
+     "why": "Semver in Rust has surprises: a new defaulted trait method can still break callers through name clashes, and raising the minimum Rust version deserves a minor bump. A tool catches what review misses."
+    }
+   ],
+   "anti": [
+    [
+     "Stringly typed APIs",
+     "`status: String` accepts `\"actve\"` and fails far from the typo.",
+     "An enum, with `FromStr` or serde doing the parsing at the edge."
+    ],
+    [
+     "Public fields on a type with rules",
+     "Anyone can build an invalid value and skip your check.",
+     "Private fields, a constructor, read-only accessors."
+    ],
+    [
+     "`dyn Trait` everywhere",
+     "Heap allocation and virtual calls by default, plus the limits of dyn compatibility. `async fn` in traits is not dyn compatible.",
+     "Generics for arguments, an enum for closed sets, `dyn` at one boundary."
+    ],
+    [
+     "Over-generic signatures",
+     "Five type parameters and a `where` clause no one can read, to support one caller.",
+     "Start concrete. Add a generic when the second real caller shows up."
+    ],
+    [
+     "`Deref` used as inheritance",
+     "Hides which methods exist and confuses `self`.",
+     "Forwarding methods or a trait. `Deref` is for smart pointers."
+    ]
+   ],
+   "decisions": [
+    [
+     "Generics or `dyn Trait`?",
+     "Generics or `impl Trait` for arguments. `dyn` when you need a `Vec` of mixed types, a plugin point, or shorter compile times at a boundary."
+    ],
+    [
+     "`impl Into<String>` or `&str` in a parameter?",
+     "`&str` if you only read. `impl Into<String>` if you are going to store it, so callers with a `String` avoid a copy."
+    ],
+    [
+     "Which builder derive?",
+     "`bon` for new code: it checks required fields at compile time and also gives functions named arguments. `typed-builder` is the established alternative."
+    ],
+    [
+     "Is adding a trait method a breaking change?",
+     "Without a default: yes, major. With a default: usually fine, but it can clash with a method of the same name. Sealing the trait removes the risk."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "bon",
+     "v": "default",
+     "use": "Compile-time-checked builders and named arguments."
+    },
+    {
+     "name": "typed-builder",
+     "v": "alt",
+     "use": "Compile-time-checked builders for structs."
+    },
+    {
+     "name": "derive_builder",
+     "v": "niche",
+     "use": "Run-time-checked builders.",
+     "note": "No release since 2024."
+    },
+    {
+     "name": "bitflags",
+     "v": "default",
+     "use": "Sets of on/off options that combine."
+    },
+    {
+     "name": "derive_more",
+     "v": "alt",
+     "use": "Derives `Display`, `From`, `Add` and friends for newtypes."
+    },
+    {
+     "name": "strum",
+     "v": "alt",
+     "use": "Derives string conversion and iteration for enums."
+    },
+    {
+     "name": "cargo-semver-checks",
+     "v": "default",
+     "use": "Finds semver-breaking API changes in CI."
+    }
+   ]
+  },
+  {
+   "id": "errors",
+   "title": "Error handling",
+   "short": "Errors",
+   "group": "The language",
+   "thesis": "Libraries return typed errors that callers can match on. Applications add context and report once at the top. Panics are for bugs.",
+   "intro": [
+    "Picture a config file that fails to load. The file system says `No such file or directory`. That is true and useless. What you want in the log is: `starting server: loading config: reading /etc/app.toml: No such file or directory`. Each layer added one line about what it was trying to do.",
+    "Getting that message takes three habits: keep the cause, add context on the way up, and print the chain in exactly one place."
+   ],
+   "figure": "errors",
+   "decider": "error",
+   "principles": [
+    [
+     "An error type is part of your public API.",
+     "Callers write code against its variants, so design it as carefully as your functions."
+    ],
+    [
+     "A panic means the program is wrong.",
+     "Bad input, a missing file and a dropped connection are expected. They return `Result`."
+    ],
+    [
+     "Never lose the cause.",
+     "Wrap the underlying error as a source. Formatting it into a string throws away its type and its backtrace."
+    ],
+    [
+     "Report an error once.",
+     "Log it where it is handled. Logging at every level turns one failure into five log lines."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "In a library, return an enum that derives `thiserror::Error`.",
+     "why": "Callers can match on the variant they care about, and the error is `Send + Sync + 'static`, so it crosses threads and fits inside `anyhow`. Mark it `#[non_exhaustive]` so you can add variants.",
+     "good": "#[derive(Debug, thiserror::Error)]\n#[non_exhaustive]\npub enum StoreError {\n    #[error(\"key {0:?} not found\")]\n    NotFound(String),\n    #[error(\"reading the store file\")]\n    Io(#[from] std::io::Error),\n}"
+    },
+    {
+     "rule": "In an application, return `anyhow::Result` and add `.context()` at each step.",
+     "why": "Application code mostly reports errors. One line of context per layer makes the final message read as the story of what the program was doing.",
+     "bad": "let text = std::fs::read_to_string(path)?;\n// Error: No such file or directory (os error 2)",
+     "good": "use anyhow::{Context, Result};\n\nlet text = std::fs::read_to_string(path)\n    .with_context(|| format!(\"reading config {}\", path.display()))?;\n// Error: reading config /etc/app.toml\n// Caused by: No such file or directory (os error 2)"
+    },
+    {
+     "rule": "Never use `String`, `()` or `Box<dyn Error>` as the error type of a public function.",
+     "why": "A caller cannot match on a string, and `()` says nothing at all. A typed error costs ten lines with `thiserror`."
+    },
+    {
+     "rule": "Use `?` to propagate. Keep `unwrap()` for tests, and write `expect()` with the reason it cannot fail.",
+     "why": "`unwrap` on anything the outside world controls is a crash waiting for the right input. An `expect` message states the invariant, so the next reader can check it.",
+     "bad": "let port: u16 = std::env::var(\"PORT\").unwrap().parse().unwrap();",
+     "good": "let port: u16 = std::env::var(\"PORT\")\n    .context(\"PORT is not set\")?\n    .parse()\n    .context(\"PORT is not a number\")?;\n\nlet re = Regex::new(r\"^\\d+$\").expect(\"pattern is a valid literal\");"
+    },
+    {
+     "rule": "Write error messages in lowercase, without a full stop, and without repeating the cause.",
+     "why": "Errors get wrapped, so your message lands in the middle of a chain. Describe what this layer was doing and let the source describe itself.",
+     "bad": "#[error(\"Failed to read file: {0}.\")]   // cause printed twice in a chain\nIo(#[from] std::io::Error),",
+     "good": "#[error(\"reading the store file\")]\nIo(#[from] std::io::Error),"
+    },
+    {
+     "rule": "Convert errors to a response in one place.",
+     "why": "In a web service that place is an `IntoResponse` impl for your error type. It picks the status code, logs the full chain once and shows the client a safe message. Handlers just use `?`."
+    },
+    {
+     "rule": "Do not return `Result` from `main` if a user will read the output.",
+     "why": "`fn main() -> Result<(), E>` prints the `Debug` form, which for most enums is unreadable. Use `anyhow::Result` there, which prints the chain, or print it yourself and call `std::process::exit`."
+    },
+    {
+     "rule": "Do not throw away a `Result` with `let _ =` or `.ok()` unless a comment says why.",
+     "why": "Silent failure is the hardest kind to debug. If ignoring it is right, one line of comment proves you thought about it. `inspect_err` lets you log and still pass the error on."
+    }
+   ],
+   "anti": [
+    [
+     "`anyhow::Error` in a library's public API",
+     "Callers cannot tell a timeout from a parse failure without downcasting.",
+     "A typed enum. Keep `anyhow` for binaries."
+    ],
+    [
+     "Log and return",
+     "Every layer logs the same failure. Logs fill with duplicates.",
+     "Propagate with context. Log once where the error is handled."
+    ],
+    [
+     "`.map_err(|e| e.to_string())`",
+     "Drops the type, the source chain and the backtrace.",
+     "A `#[from]` or `#[source]` field."
+    ],
+    [
+     "Panics as control flow",
+     "`catch_unwind` does nothing under `panic = \"abort\"`, and a panic can leave shared state half-updated.",
+     "`Result` for anything expected."
+    ],
+    [
+     "One giant error enum for the whole crate",
+     "Every function appears able to fail in forty ways, and none of them is accurate.",
+     "An error type per module or per operation, when the failure sets differ."
+    ]
+   ],
+   "decisions": [
+    [
+     "`thiserror` or `anyhow`?",
+     "Both. `thiserror` where code reacts to errors, `anyhow` where a person reads them. A typical service uses typed errors in the domain and `anyhow` in `main` and glue."
+    ],
+    [
+     "`anyhow` or `eyre`?",
+     "`anyhow`. Pick `eyre` with `color-eyre` only if you want custom or coloured reports in a CLI."
+    ],
+    [
+     "`thiserror` or `snafu`?",
+     "`thiserror`. `snafu` suits large codebases that want a typed context struct at every call site."
+    ],
+    [
+     "When is `unwrap()` fine?",
+     "In tests, in examples, and on a value your own code just made valid. Everywhere else use `?` or `expect` with a reason."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "thiserror",
+     "v": "default",
+     "use": "Derives `Error`, `Display` and `From` for typed errors."
+    },
+    {
+     "name": "anyhow",
+     "v": "default",
+     "use": "One error type for applications, with context and backtraces."
+    },
+    {
+     "name": "snafu",
+     "v": "alt",
+     "use": "Typed context selectors on every error."
+    },
+    {
+     "name": "eyre",
+     "v": "alt",
+     "use": "An `anyhow` fork with pluggable report formats."
+    },
+    {
+     "name": "color-eyre",
+     "v": "niche",
+     "use": "Coloured, sectioned error reports for CLIs."
+    },
+    {
+     "name": "miette",
+     "v": "niche",
+     "use": "Diagnostics that point at spans of source text, for parsers and compilers.",
+     "note": "No release since April 2025. Check activity first."
+    },
+    {
+     "name": "error-stack",
+     "v": "niche",
+     "use": "Errors with attachments and a report stack."
+    },
+    {
+     "name": "ariadne",
+     "v": "niche",
+     "use": "Pretty diagnostics against source text."
+    },
+    {
+     "name": "failure",
+     "v": "avoid",
+     "use": "Old error crate.",
+     "note": "Its job moved into std. Same for `error-chain`."
+    }
+   ]
+  },
+  {
+   "id": "idioms",
+   "title": "Idioms and macros",
+   "short": "Idioms and macros",
+   "group": "The language",
+   "thesis": "Write a function first, a generic second, a trait third. Write a macro only when the syntax itself has to change.",
+   "intro": [
+    "Idiomatic Rust reads like a pipeline of small transformations with the failure cases named. You get there with a handful of tools the language already has: iterators, `match`, `Option` and `Result` combinators, and `?`.",
+    "Macros sit at the far end of that list. They are powerful and they cost you error messages, compile time and readers. A macro that could have been a function is a bug in the design."
+   ],
+   "principles": [
+    [
+     "Use the least magic that works.",
+     "Function, then generic, then trait, then `macro_rules!`, then a proc macro. Stop at the first one that does the job."
+    ],
+    [
+     "Let the compiler nag you, on your terms.",
+     "Set lints once in `Cargo.toml` and fix what they find. Suppress one with `#[expect(..., reason = \"...\")]`, which warns you when the excuse stops being needed."
+    ],
+    [
+     "Prefer expressions.",
+     "`if`, `match` and blocks return values. Use that instead of declaring a variable and assigning it in three branches."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Reach for iterators and combinators before index loops.",
+     "why": "An iterator chain states what you want, skips bounds checks the compiler cannot remove from indexing, and never goes off by one.",
+     "bad": "let mut names = Vec::new();\nfor i in 0..users.len() {\n    if users[i].active {\n        names.push(users[i].name.clone());\n    }\n}",
+     "good": "let names: Vec<_> = users.iter()\n    .filter(|u| u.active)\n    .map(|u| u.name.clone())\n    .collect();"
+    },
+    {
+     "rule": "Use `let ... else` and `if let` chains to keep the happy path flat.",
+     "why": "Early returns for the failure cases leave the main logic unindented. Let chains (stable in the 2024 edition) remove the last reason for nested `if let`.",
+     "bad": "if let Some(user) = find(id) {\n    if let Some(email) = user.email {\n        if email.verified {\n            send(email);\n        }\n    }\n}",
+     "good": "let Some(user) = find(id) else { return };\n\nif let Some(email) = user.email && email.verified {\n    send(email);\n}"
+    },
+    {
+     "rule": "Implement `From` for conversions and let `?` and `.into()` use it.",
+     "why": "One `From` impl gives you `Into` for free and lets `?` convert errors without `map_err`. Use `TryFrom` when the conversion can fail."
+    },
+    {
+     "rule": "Implement `Default` and use struct update syntax for options.",
+     "why": "Callers set the two fields they care about and take the rest. You can add fields later without touching them.",
+     "good": "let opts = Options { retries: 5, ..Default::default() };"
+    },
+    {
+     "rule": "Write a function before a macro.",
+     "why": "A function is type-checked, shows up in docs, has good errors and evaluates its arguments once. A macro that repeats an argument evaluates it twice.",
+     "bad": "macro_rules! square { ($x:expr) => { $x * $x }; }\nsquare!(next_id()); // calls next_id twice",
+     "good": "fn square(x: u64) -> u64 { x * x }"
+    },
+    {
+     "rule": "Use `macro_rules!` for repetition a function cannot express, and keep it small.",
+     "why": "Its honest uses are implementing a trait for a list of types, and tiny DSLs. It needs no extra crate and no extra compile step.",
+     "good": "macro_rules! impl_id {\n    ($($t:ident),*) => { $(\n        impl Id for $t { fn raw(&self) -> u64 { self.0 } }\n    )* };\n}\nimpl_id!(UserId, OrderId, InvoiceId);"
+    },
+    {
+     "rule": "Write a proc macro only when you must read the shape of a type.",
+     "why": "A derive has to see fields and attributes, so it has to be a proc macro. It also needs its own crate and adds compile time for every user. Parse with `syn`, generate with `quote`, read attributes with `darling`."
+    },
+    {
+     "rule": "Report proc macro errors with `syn::Error`, never with `panic!`.",
+     "why": "A panic points at the derive line and says little. A spanned error underlines the exact token the user got wrong. Test both with `trybuild`.",
+     "good": "return syn::Error::new_spanned(&field.ty, \"expected a String field\")\n    .to_compile_error()\n    .into();"
+    },
+    {
+     "rule": "Set lints in `Cargo.toml`. Do not put `#![deny(warnings)]` in the source.",
+     "why": "With `deny(warnings)` in the code, a new compiler release that adds a lint breaks your build and everyone who depends on you. Deny warnings in CI instead.",
+     "lang": "ini",
+     "good": "[workspace.lints.rust]\nunsafe_code = \"forbid\"\n\n[workspace.lints.clippy]\nunwrap_used = \"warn\"\ndbg_macro = \"deny\""
+    }
+   ],
+   "anti": [
+    [
+     "Writing Java in Rust",
+     "Trait hierarchies, getters and setters for everything, and `Box<dyn>` fields to imitate inheritance.",
+     "Data in structs and enums, behaviour in functions and small traits, composition by holding fields."
+    ],
+    [
+     "Sentinel values",
+     "`-1` or an empty string meaning `none` will be used as a real value one day.",
+     "`Option<T>`."
+    ],
+    [
+     "Enormous `match` arms",
+     "Two hundred lines per arm hide the shape of the decision.",
+     "One function per arm. The `match` then reads as a table."
+    ],
+    [
+     "`#[allow]` without a reason",
+     "Nobody remembers why, so nobody dares to remove it.",
+     "`#[expect(lint, reason = \"...\")]`."
+    ],
+    [
+     "A macro to save ten lines",
+     "Readers must expand it in their heads and tools lose track of the code.",
+     "A function or a generic."
+    ]
+   ],
+   "decisions": [
+    [
+     "`macro_rules!` or a proc macro?",
+     "`macro_rules!` when matching tokens is enough. A proc macro when you need field names, types or attributes."
+    ],
+    [
+     "Const generic or a run-time length?",
+     "A const generic when the size is part of the type, like `Matrix<3, 3>`. A slice or `Vec` when the length comes from input."
+    ],
+    [
+     "`impl Trait` or a named generic?",
+     "`impl Trait` for simple arguments and return types. A named generic when two parameters must be the same type or callers need turbofish."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "syn",
+     "v": "default",
+     "use": "Parses Rust code inside proc macros.",
+     "note": "Major versions change the syntax tree. Pin one."
+    },
+    {
+     "name": "quote",
+     "v": "default",
+     "use": "Generates Rust code inside proc macros."
+    },
+    {
+     "name": "darling",
+     "v": "default",
+     "use": "Reads `#[attribute(options)]` into a typed struct with good errors."
+    },
+    {
+     "name": "trybuild",
+     "v": "default",
+     "use": "Tests that code fails to compile with the message you expect."
+    },
+    {
+     "name": "cargo-expand",
+     "v": "default",
+     "use": "Shows what a macro expands to.",
+     "note": "Needs a nightly toolchain installed."
+    },
+    {
+     "name": "itertools",
+     "v": "default",
+     "use": "The iterator methods std is missing: `chunks`, `join`, `sorted`, `dedup_by`."
+    },
+    {
+     "name": "paste",
+     "v": "avoid",
+     "use": "Builds identifiers in `macro_rules!`.",
+     "note": "Archived by its author. Prefer a proc macro if you need this."
+    }
+   ]
+  },
+  {
+   "id": "unsafe",
+   "title": "Unsafe and FFI",
+   "short": "Unsafe and FFI",
+   "group": "The language",
+   "thesis": "`unsafe` does not turn the rules off. It moves the proof from the compiler to you, so write the proof down and keep the area it covers small.",
+   "intro": [
+    "Safe Rust makes one promise: no matter what a caller does, there is no undefined behaviour. An `unsafe` block is where you take over that promise by hand. So the unit of trust is the module: a small one, with unsafe inside and a safe API outside that holds for every possible caller.",
+    "Most programs need none of it. The honest reasons are calling C, talking to hardware, and building a data structure the borrow checker cannot express."
+   ],
+   "principles": [
+    [
+     "A safe function must be sound for every input.",
+     "If safe code can cause undefined behaviour through your API, the bug is yours, whatever the caller did."
+    ],
+    [
+     "Every unsafe block carries its proof.",
+     "A `// SAFETY:` comment names the invariant and where it is established. Without it a reviewer has nothing to check."
+    ],
+    [
+     "Generate the boundary, do not type it.",
+     "Hand-copied C declarations drift from the header and still compile. The mismatch shows up as memory corruption."
+    ],
+    [
+     "Tools are evidence, not proof.",
+     "Miri and sanitizers find bugs on the paths your tests run. They say nothing about paths that did not run."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Put a `// SAFETY:` comment on every unsafe block.",
+     "why": "It is the proof the compiler no longer does for you. Clippy's `undocumented_unsafe_blocks` enforces it.",
+     "bad": "let first = unsafe { *ptr };",
+     "good": "// SAFETY: ptr came from Box::into_raw in new() and is freed\n// only in Drop, so it is valid and aligned here.\nlet first = unsafe { *ptr };"
+    },
+    {
+     "rule": "Keep each unsafe block to one operation, even inside an `unsafe fn`.",
+     "why": "A wide block hides which line needs the proof. The 2024 edition warns when an `unsafe fn` body does unsafe things without its own block."
+    },
+    {
+     "rule": "Document an `unsafe fn` with a `# Safety` section that lists what the caller must guarantee.",
+     "why": "The contract moves to the caller, so the caller has to be able to read it. Each call site then answers it in its own SAFETY comment."
+    },
+    {
+     "rule": "Use `MaybeUninit` for uninitialised memory. Never `mem::zeroed` or `mem::uninitialized`.",
+     "why": "All zeros is not a valid value for references, `NonNull`, `bool`-like enums and many other types. Creating one is undefined behaviour at once, even if you never read it.",
+     "bad": "let mut cfg: Config = unsafe { std::mem::zeroed() };\nc_fill(&mut cfg);",
+     "good": "let mut cfg = MaybeUninit::<Config>::uninit();\n// SAFETY: c_fill writes every field before returning 0.\nlet cfg = unsafe {\n    if c_fill(cfg.as_mut_ptr()) != 0 { return Err(Error::Fill); }\n    cfg.assume_init()\n};"
+    },
+    {
+     "rule": "Model a nullable pointer as `Option<NonNull<T>>` or `Option<&T>`.",
+     "why": "References are never null. `Option` of a reference uses null for `None` at no cost, and the type forces the null check."
+    },
+    {
+     "rule": "Generate C bindings with `bindgen` from the real header.",
+     "why": "The compiler cannot check a hand-written `extern` declaration against C. One wrong integer width corrupts the stack silently. `bindgen` needs libclang at build time, so some projects commit the generated file instead."
+    },
+    {
+     "rule": "Mark every type that crosses the boundary `#[repr(C)]` and use the `std::ffi` types.",
+     "why": "Rust may reorder struct fields. `repr(C)` fixes the layout C expects, and `c_int`, `c_char` and `CStr` match C's sizes on every platform. Write C strings as `c\"literal\"`."
+    },
+    {
+     "rule": "Write 2024-edition FFI: `unsafe extern` blocks and `#[unsafe(no_mangle)]`.",
+     "why": "Symbol names are one global namespace the compiler cannot check, so the edition makes you say `unsafe` where you rely on it.",
+     "good": "unsafe extern \"C\" {\n    pub safe fn abs(x: c_int) -> c_int;       // no preconditions\n    pub unsafe fn strlen(s: *const c_char) -> usize;\n}\n\n#[unsafe(no_mangle)]\npub extern \"C\" fn mylib_version() -> u32 { 3 }"
+    },
+    {
+     "rule": "Give every object that crosses the boundary one `create` and one `free`, on the same side.",
+     "why": "Memory allocated by Rust must be freed by Rust, and the same for C, because the allocators differ. Wrap foreign handles in a Rust type whose `Drop` calls the free function.",
+     "good": "#[unsafe(no_mangle)]\npub extern \"C\" fn engine_new() -> *mut Engine {\n    Box::into_raw(Box::new(Engine::default()))\n}\n\n/// # Safety\n/// `e` must come from engine_new and not be used afterwards.\n#[unsafe(no_mangle)]\npub unsafe extern \"C\" fn engine_free(e: *mut Engine) {\n    if !e.is_null() { drop(unsafe { Box::from_raw(e) }); }\n}"
+    },
+    {
+     "rule": "Run Miri on tests of pure-Rust unsafe code, and sanitizers on tests that link C or C++.",
+     "why": "Miri catches aliasing and provenance bugs but cannot see into native code. Sanitizers see native code only if it was built with the same `-fsanitize` flag. You need both to cover a mixed codebase."
+    }
+   ],
+   "anti": [
+    [
+     "A safe wrapper that trusts its caller",
+     "A safe `fn get(&self, i: usize)` that skips the bounds check is unsound, however careful today's callers are.",
+     "Check inside, return `Option`, or mark the function `unsafe`."
+    ],
+    [
+     "`transmute` to convert",
+     "It checks only size. A wrong enum value or a null reference is instant undefined behaviour.",
+     "`as` casts, `from_bits`, `TryFrom`, or `bytemuck` and `zerocopy`, which check at compile time."
+    ],
+    [
+     "`static mut`",
+     "Any reference to it is a data race waiting to happen. The 2024 edition rejects it.",
+     "An atomic, a `Mutex`, or `OnceLock`."
+    ],
+    [
+     "Unsafe for speed without a benchmark",
+     "`get_unchecked` rarely beats an iterator, and now you own a proof obligation.",
+     "Measure. Restructure so the compiler can remove the check."
+    ],
+    [
+     "Passing `&T` or `&mut T` across FFI",
+     "The other side does not know Rust's aliasing rules and will break them.",
+     "Raw pointers at the boundary, turned into references inside a justified block."
+    ]
+   ],
+   "decisions": [
+    [
+     "Which binding tool?",
+     "C: `bindgen` to call it, `cbindgen` to be called. C++: `cxx`. Python: `pyo3` with `maturin`. Node: `napi-rs`. Swift and Kotlin from one core: `uniffi`."
+    ],
+    [
+     "`extern \"C\"` or `extern \"C-unwind\"`?",
+     "`extern \"C\"`. A panic that reaches it aborts the process, which is safe. Use `catch_unwind` inside if you would rather return an error code. `C-unwind` is only for unwinding through C++ frames on purpose."
+    ],
+    [
+     "Write unsafe or use a crate?",
+     "std first, then a vetted crate (`bytemuck`, `zerocopy`, `memmap2`). Write your own only when neither fits, behind a small safe API."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "miri",
+     "v": "default",
+     "use": "Interpreter that detects undefined behaviour in Rust code.",
+     "note": "A rustup component on nightly. Cannot check native code."
+    },
+    {
+     "name": "bindgen",
+     "v": "default",
+     "use": "Generates Rust declarations from C headers."
+    },
+    {
+     "name": "cbindgen",
+     "v": "default",
+     "use": "Generates a C header from your Rust API."
+    },
+    {
+     "name": "cxx",
+     "v": "default",
+     "use": "Safe two-way interop with C++."
+    },
+    {
+     "name": "pyo3",
+     "v": "default",
+     "use": "Python extension modules in Rust."
+    },
+    {
+     "name": "maturin",
+     "v": "default",
+     "use": "Builds and publishes `pyo3` wheels."
+    },
+    {
+     "name": "napi-rs",
+     "v": "default",
+     "use": "Node.js native addons with generated TypeScript types."
+    },
+    {
+     "name": "uniffi",
+     "v": "default",
+     "use": "Kotlin, Swift, Python and Ruby bindings from one Rust interface."
+    },
+    {
+     "name": "cc",
+     "v": "default",
+     "use": "Compiles C and C++ sources from `build.rs`."
+    },
+    {
+     "name": "libc",
+     "v": "default",
+     "use": "C types and function declarations for the platform."
+    },
+    {
+     "name": "bytemuck",
+     "v": "default",
+     "use": "Safe casts between plain-data types and bytes."
+    },
+    {
+     "name": "cargo-careful",
+     "v": "niche",
+     "use": "Runs tests with extra std debug checks. Faster than Miri, catches less."
+    }
+   ]
+  },
+  {
+   "id": "async",
+   "title": "Async and concurrency",
+   "short": "Async",
+   "group": "Running code",
+   "thesis": "Async is for waiting, threads are for computing. Use tokio, bound every queue, and treat every `.await` as a place where your code may simply stop.",
+   "intro": [
+    "A tokio worker thread runs one task until that task hits an `.await` that is not ready, then it picks up another. So a task that computes for 200 ms without awaiting freezes every other task on that thread for 200 ms. That one fact explains most async performance bugs.",
+    "The other half is cancellation. Dropping a future cancels it, and it can be dropped at any `.await`. `select!` and timeouts do this all the time. Code that is half-way through a multi-step write when that happens leaves the mess behind."
+   ],
+   "figure": "backpressure",
+   "decider": "conc",
+   "principles": [
+    [
+     "Cancellation is a drop.",
+     "Any future can vanish at any `.await`. Keep state consistent across each one, or run the critical part in a spawned task that cannot be dropped by the caller."
+    ],
+    [
+     "Give each piece of mutable state one owner.",
+     "A task that owns the state and reads commands from a channel needs no lock and cannot deadlock."
+    ],
+    [
+     "Bound everything.",
+     "Channels, in-flight requests and blocking pools all need a number. A queue without a limit turns a slow consumer into an out-of-memory crash."
+    ],
+    [
+     "Shutdown is a feature.",
+     "Signal it with a `CancellationToken`, wait for tasks to finish, and put a deadline on the wait."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Never block an async worker. Send blocking calls to `spawn_blocking` and CPU work to rayon.",
+     "why": "Anything that takes more than about 100 microseconds between awaits starves other tasks. That includes `std::fs`, `std::thread::sleep`, password hashing and big JSON parses.",
+     "bad": "async fn handler(body: Bytes) -> Hash {\n    argon2_hash(&body) // 80 ms on the async worker\n}",
+     "good": "async fn handler(body: Bytes) -> Result<Hash> {\n    let hash = tokio::task::spawn_blocking(move || argon2_hash(&body)).await?;\n    Ok(hash)\n}"
+    },
+    {
+     "rule": "Use `std::sync::Mutex` for short critical sections, and never hold its guard across an `.await`.",
+     "why": "The std mutex is faster and is what the tokio docs recommend for plain data. `tokio::sync::Mutex` is only for the rare lock that must stay held while awaiting, such as one shared connection. Clippy's `await_holding_lock` catches mistakes.",
+     "bad": "let mut cache = state.cache.lock().unwrap();\nlet user = db.fetch(id).await?;   // guard held across await\ncache.insert(id, user);",
+     "good": "let user = db.fetch(id).await?;\nstate.cache.lock().unwrap().insert(id, user);"
+    },
+    {
+     "rule": "Use bounded channels and `.send().await`.",
+     "why": "When the channel is full the sender waits, so a slow consumer slows the producer instead of filling memory. Use `try_send` only when dropping the message is the designed answer. Play with the demo above to see the difference.",
+     "bad": "let (tx, rx) = mpsc::unbounded_channel();",
+     "good": "let (tx, rx) = mpsc::channel(1024);\ntx.send(job).await?; // waits when the worker is behind"
+    },
+    {
+     "rule": "Put only cancel-safe futures in `select!`.",
+     "why": "`select!` drops the branches that lose. A dropped `read_exact` or `write_all` has already moved some bytes, and they are gone. `recv()`, `accept()` and `Interval::tick()` are safe. Check the docs of each method.",
+     "bad": "loop {\n    tokio::select! {\n        r = stream.read_exact(&mut buf) => handle(r?), // loses bytes if cancelled\n        _ = shutdown.cancelled() => break,\n    }\n}",
+     "good": "let mut frames = FramedRead::new(stream, LengthDelimitedCodec::new());\nloop {\n    tokio::select! {\n        Some(frame) = frames.next() => handle(frame?), // buffer survives\n        _ = shutdown.cancelled() => break,\n    }\n}"
+    },
+    {
+     "rule": "Keep a handle to every task you spawn.",
+     "why": "A detached task that panics or fails does so silently. A `JoinSet` collects results as they finish and aborts what is left when it is dropped.",
+     "bad": "tokio::spawn(async move { sync_account(id).await }); // errors vanish",
+     "good": "let mut tasks = JoinSet::new();\nfor id in ids { tasks.spawn(sync_account(id)); }\nwhile let Some(res) = tasks.join_next().await {\n    res??; // first ? is a panic or abort, second is the task's error\n}"
+    },
+    {
+     "rule": "Limit concurrency with a number, not with hope.",
+     "why": "Spawning a task per item for a million items opens a million connections. `buffer_unordered(n)` on a stream or a `Semaphore` keeps a fixed number in flight.",
+     "good": "stream::iter(urls)\n    .map(|url| fetch(url))\n    .buffer_unordered(32)      // at most 32 requests at once\n    .try_collect::<Vec<_>>()\n    .await?;"
+    },
+    {
+     "rule": "Shut down with a `CancellationToken` and a `TaskTracker`.",
+     "why": "Cancellation is cooperative: tasks must watch the token. Waiting on the tracker makes shutdown finish when the work does, and a timeout around the wait stops one stuck task from blocking a deploy.",
+     "good": "let token = CancellationToken::new();\nlet tracker = TaskTracker::new();\ntracker.spawn(worker(token.clone()));\n\nshutdown_signal().await;\ntoken.cancel();\ntracker.close();\nlet _ = tokio::time::timeout(Duration::from_secs(30), tracker.wait()).await;"
+    },
+    {
+     "rule": "Put a timeout on every call that leaves the process.",
+     "why": "A peer that accepts the connection and then says nothing will hold your task forever. `reqwest::Client` has no overall timeout unless you set one."
+    },
+    {
+     "rule": "Write `async fn` in traits directly, and add `Send` where you spawn.",
+     "why": "Async functions in traits are stable. Their futures carry no `Send` promise, so generic code that spawns them needs `trait_variant::make` or an explicit bound. For `dyn Trait` you still need `async-trait` or a boxed future."
+    }
+   ],
+   "anti": [
+    [
+     "Blocking in async code",
+     "One slow call stalls every task on that worker. Latency spikes with no CPU use.",
+     "`spawn_blocking`, async IO, or rayon behind a `oneshot`."
+    ],
+    [
+     "`tokio::spawn` and forget",
+     "Panics and errors disappear, and tasks outlive shutdown.",
+     "`JoinSet` or `TaskTracker`."
+    ],
+    [
+     "Unbounded channels by default",
+     "Memory grows until the process is killed.",
+     "`mpsc::channel(n)`. Choose `n` from measured load."
+    ],
+    [
+     "`Arc<Mutex<Vec<Job>>>` as a queue",
+     "You have rebuilt a channel without wake-ups or backpressure.",
+     "A channel and one owner task."
+    ],
+    [
+     "A new `sleep` in every `select!` loop turn",
+     "The timer restarts each time another branch wins, so it may never fire.",
+     "Create the timer once outside the loop, or use `interval`."
+    ],
+    [
+     "`par_iter` inside a handler",
+     "Rayon blocks the calling thread, which here is an async worker.",
+     "`rayon::spawn` plus a `oneshot` reply, with a semaphore to cap batches."
+    ]
+   ],
+   "decisions": [
+    [
+     "tokio or another runtime?",
+     "tokio. The ecosystem assumes it. `async-std` is discontinued and points to `smol`, which is fine for small programs. `glommio` and `monoio` (io_uring, thread per core) have had no release since 2024."
+    ],
+    [
+     "`join!` or `select!`?",
+     "`join!` when you need every result. `select!` when the first to finish decides and the rest should be cancelled."
+    ],
+    [
+     "Which channel?",
+     "`tokio::sync::mpsc` for work queues, `oneshot` for a single reply, `watch` for the latest value of a setting, `broadcast` for events to many listeners. `crossbeam-channel` in code with no async."
+    ],
+    [
+     "`spawn_blocking` or rayon?",
+     "`spawn_blocking` for blocking IO and library calls that finish. Rayon for CPU work that can be split, because its pool is sized to your cores."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "tokio",
+     "v": "default",
+     "use": "The async runtime: tasks, timers, IO, channels.",
+     "note": "Has LTS release lines for slow-moving projects."
+    },
+    {
+     "name": "tokio-util",
+     "v": "default",
+     "use": "`CancellationToken`, `TaskTracker`, codecs."
+    },
+    {
+     "name": "futures",
+     "v": "default",
+     "use": "Stream combinators, `join_all`, `select` helpers."
+    },
+    {
+     "name": "rayon",
+     "v": "default",
+     "use": "Data parallelism for CPU work: `par_iter`."
+    },
+    {
+     "name": "crossbeam-channel",
+     "v": "default",
+     "use": "Fast channels for threaded, non-async code."
+    },
+    {
+     "name": "trait-variant",
+     "v": "default",
+     "use": "Generates the `Send` version of a trait with async methods."
+    },
+    {
+     "name": "async-trait",
+     "v": "alt",
+     "use": "Async methods on `dyn Trait`.",
+     "note": "Boxes each returned future."
+    },
+    {
+     "name": "flume",
+     "v": "alt",
+     "use": "One channel type for both sync and async callers.",
+     "note": "Maintenance mode: critical fixes only."
+    },
+    {
+     "name": "smol",
+     "v": "alt",
+     "use": "A small runtime made of separate pieces.",
+     "note": "Last release in 2024."
+    },
+    {
+     "name": "loom",
+     "v": "niche",
+     "use": "Tests every interleaving of concurrent code that uses atomics and locks."
+    },
+    {
+     "name": "tokio-console",
+     "v": "niche",
+     "use": "A live view of tasks: which are stuck, which never yield."
+    },
+    {
+     "name": "async-std",
+     "v": "avoid",
+     "use": "Older runtime.",
+     "note": "Discontinued. Its README recommends `smol`."
+    }
+   ]
+  },
+  {
+   "id": "streams",
+   "title": "Streams, messaging and pipelines",
+   "short": "Streams",
+   "group": "Running code",
+   "thesis": "Bytes arrive in arbitrary chunks, queues fill up, and data sets outgrow memory. Good pipeline code assumes all three from the first line.",
+   "intro": [
+    "Send two 10-byte messages over TCP and the reader may get one 20-byte chunk, or chunks of 3, 14 and 3. A `read` returns whatever has arrived. Code that treats one read as one message works on your laptop and fails under load.",
+    "The fix is a codec: a small state machine that keeps a buffer and hands out whole frames. The same thinking, never assume and always bound, carries through brokers and columnar data."
+   ],
+   "principles": [
+    [
+     "Every buffer has a bound.",
+     "Channels, in-flight futures, frame sizes and batch sizes each get a number you chose."
+    ],
+    [
+     "Share buffers, copy on purpose.",
+     "`Bytes` lets many tasks hold views of one allocation. Copy a slice out only when you keep it long after the rest."
+    ],
+    [
+     "Streams are lazy.",
+     "Nothing runs until something polls the stream, and dropping it stops the work."
+    ],
+    [
+     "Pick the engine by the shape of the data.",
+     "Messages go through a broker client. Tables go through Arrow, with Polars or DataFusion to query them."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Frame byte streams with a `tokio-util` codec.",
+     "why": "A `Decoder` keeps the partial data between reads and returns `Ok(None)` until a full frame is there. `LengthDelimitedCodec` and `LinesCodec` cover most protocols.",
+     "bad": "let n = socket.read(&mut buf).await?;\nlet msg: Msg = serde_json::from_slice(&buf[..n])?; // half a message, or two",
+     "good": "let mut frames = Framed::new(socket, LengthDelimitedCodec::new());\nwhile let Some(frame) = frames.next().await {\n    let msg: Msg = serde_json::from_slice(&frame?)?;\n    handle(msg).await?;\n}"
+    },
+    {
+     "rule": "Cap the frame length on anything that reads from the network.",
+     "why": "A peer that sends a length prefix of 4 GB makes your buffer grow until the process dies. Set a maximum and close the connection when it is exceeded.",
+     "good": "let codec = LengthDelimitedCodec::builder()\n    .max_frame_length(8 * 1024 * 1024)\n    .new_codec();"
+    },
+    {
+     "rule": "Build with `BytesMut`, share as `Bytes`.",
+     "why": "`freeze()` and `split()` copy nothing, and cloning a `Bytes` bumps a counter. One caveat: a 10-byte slice kept in a cache keeps its whole 64 KB buffer alive. Use `Bytes::copy_from_slice` for small things you keep."
+    },
+    {
+     "rule": "Flush a sink before you drop it.",
+     "why": "`Framed` and `BufWriter` hold written data in memory. Dropping them without `flush()` or `close()` silently loses the tail of your output."
+    },
+    {
+     "rule": "Bound stream concurrency with `buffer_unordered(n)` or `buffered(n)`.",
+     "why": "Both keep at most `n` futures in flight and stop pulling from the source when full. Use `buffered` when output order must match input order."
+    },
+    {
+     "rule": "Acknowledge a message only after you have handled it.",
+     "why": "Ack first and a crash loses the message. Ack after and a crash redelivers it, so handlers must be safe to run twice. With `rdkafka` that means turning off `enable.auto.commit` and `enable.auto.offset.store`, then storing the offset after success.",
+     "lang": "rust",
+     "good": "let msg = consumer.recv().await?;\nhandle(&msg).await?;                         // idempotent\nconsumer.store_offset_from_message(&msg)?;   // only now"
+    },
+    {
+     "rule": "Process record batches as a stream. Do not collect the data set.",
+     "why": "Arrow and Parquet readers yield batches of a few thousand rows. Collecting them into one `Vec` loads the whole file and throws away the reason to use a columnar format."
+    },
+    {
+     "rule": "Write aggregations as a lazy query, not a hand loop.",
+     "why": "Polars and DataFusion push filters down into the file scan, use every core and can spill past memory. A hand-written loop does none of that.",
+     "good": "let top = LazyFrame::scan_parquet(\"events/*.parquet\", Default::default())?\n    .filter(col(\"status\").eq(lit(500)))\n    .group_by([col(\"route\")])\n    .agg([len().alias(\"errors\")])\n    .sort([\"errors\"], SortMultipleOptions::default().with_order_descending(true))\n    .limit(10)\n    .collect()?;"
+    },
+    {
+     "rule": "End a pipeline by dropping the sender.",
+     "why": "A receiver loop ends cleanly when every sender is gone and `recv()` returns `None`. In-flight items are drained, which a hard abort would lose."
+    }
+   ],
+   "anti": [
+    [
+     "One read equals one message",
+     "Works locally, breaks when the network splits or merges packets.",
+     "A codec."
+    ],
+    [
+     "`collect()` on a large stream",
+     "Memory use equals the size of the input.",
+     "Fold, write out or forward batch by batch."
+    ],
+    [
+     "Spawn per message",
+     "No limit on concurrency, no backpressure to the broker.",
+     "`buffer_unordered` or a semaphore sized to what downstream can take."
+    ],
+    [
+     "Blocking file IO inside a stream",
+     "Stalls the runtime thread for every other task.",
+     "`tokio::fs`, or `spawn_blocking` for Parquet decoding."
+    ],
+    [
+     "Upgrading Arrow, DataFusion or Polars casually",
+     "They release often with breaking changes, and Arrow and Parquet versions must match.",
+     "Pin them together and read the changelog."
+    ]
+   ],
+   "decisions": [
+    [
+     "Polars or DataFusion?",
+     "Polars for DataFrame work inside one program. DataFusion when you want SQL or are building a query engine into a service."
+    ],
+    [
+     "Parquet or Arrow IPC?",
+     "Parquet for data at rest: compressed and readable by everything. Arrow IPC for passing batches between processes with no decoding."
+    ],
+    [
+     "Kafka, NATS or RabbitMQ client?",
+     "`rdkafka`, `async-nats` and `lapin`. Each is the established client for its broker."
+    ],
+    [
+     "`async-stream` or `stream::unfold`?",
+     "`unfold` for a small state machine. The `stream!` macro when you want to write a loop with `yield`."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "tokio-stream",
+     "v": "default",
+     "use": "Adapters that turn tokio channels and intervals into streams."
+    },
+    {
+     "name": "bytes",
+     "v": "default",
+     "use": "`Bytes` and `BytesMut`: cheap shared byte buffers."
+    },
+    {
+     "name": "async-stream",
+     "v": "alt",
+     "use": "Write a stream as a generator with `yield`."
+    },
+    {
+     "name": "rdkafka",
+     "v": "default",
+     "use": "Kafka producer and consumer.",
+     "note": "Wraps the C library librdkafka."
+    },
+    {
+     "name": "async-nats",
+     "v": "default",
+     "use": "NATS client, including JetStream."
+    },
+    {
+     "name": "lapin",
+     "v": "default",
+     "use": "RabbitMQ client (AMQP 0-9-1)."
+    },
+    {
+     "name": "arrow",
+     "v": "default",
+     "use": "Columnar arrays and record batches in memory."
+    },
+    {
+     "name": "parquet",
+     "v": "default",
+     "use": "Reads and writes Parquet files.",
+     "note": "Keep on the same version line as `arrow`."
+    },
+    {
+     "name": "polars",
+     "v": "default",
+     "use": "DataFrames with lazy queries."
+    },
+    {
+     "name": "datafusion",
+     "v": "default",
+     "use": "Embeddable SQL query engine on Arrow."
+    },
+    {
+     "name": "object_store",
+     "v": "default",
+     "use": "One async API for S3, GCS, Azure and local files."
+    }
+   ]
+  },
+  {
+   "id": "performance",
+   "title": "Algorithms and performance",
+   "short": "Performance",
+   "group": "Running code",
+   "thesis": "Idiomatic Rust is already fast. Extra speed comes from measuring, then allocating less, then choosing the right collection, in that order.",
+   "intro": [
+    "A typical slow Rust program is not slow because of bounds checks or missing SIMD. It is slow because a hot loop calls `format!`, clones a `String` and builds a `Vec` it throws away, a few million times. A profiler shows this in one flame graph.",
+    "So measure first. The rest of this chapter is what to do about what you usually find."
+   ],
+   "principles": [
+    [
+     "Profile before you change anything.",
+     "Guesses about hot spots are wrong more often than right, including yours and mine."
+    ],
+    [
+     "Allocation is the usual cost.",
+     "Every `String`, `Vec`, `Box` and `format!` asks the allocator for memory. Count them in hot paths."
+    ],
+    [
+     "Write the simple version first.",
+     "Iterators and std collections compile to tight code. Keep the clever version for what a benchmark proves."
+    ],
+    [
+     "Build settings are free speed.",
+     "A release profile with LTO costs compile time, not engineering time."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Profile a release build with line tables, using samply or cargo-flamegraph.",
+     "why": "Debug builds are 10x to 100x slower and misleading. Line tables give the profiler names and line numbers at no run-time cost.",
+     "lang": "ini",
+     "good": "[profile.release]\ndebug = \"line-tables-only\"\n\n# then:  samply record ./target/release/myapp"
+    },
+    {
+     "rule": "Benchmark with criterion or divan, and pass inputs through `black_box`.",
+     "why": "Without it the optimizer may compute the answer at compile time and you measure nothing.",
+     "good": "c.bench_function(\"parse\", |b| {\n    b.iter(|| parse(std::hint::black_box(INPUT)))\n});"
+    },
+    {
+     "rule": "Reuse buffers. Preallocate with `with_capacity` when you know the size.",
+     "why": "`clear()` keeps the memory, so a buffer declared outside the loop is allocated once. `write!` into an existing `String` beats `format!` making a new one.",
+     "bad": "for line in lines {\n    let key = format!(\"{}:{}\", prefix, line); // allocates every turn\n    sink.send(key)?;\n}",
+     "good": "let mut key = String::with_capacity(64);\nfor line in lines {\n    key.clear();\n    write!(key, \"{prefix}:{line}\")?;\n    sink.send(&key)?;\n}"
+    },
+    {
+     "rule": "Keep iterator chains lazy. `collect()` once, at the end.",
+     "why": "A `collect()` in the middle of a chain builds a `Vec` only to iterate it again. Often you need no `Vec` at all: `sum`, `fold`, `any` and `for_each` consume the chain directly.",
+     "bad": "let evens: Vec<_> = xs.iter().filter(|x| *x % 2 == 0).collect();\nlet total: u64 = evens.iter().map(|x| *x * 2).sum();",
+     "good": "let total: u64 = xs.iter().filter(|x| *x % 2 == 0).map(|x| x * 2).sum();"
+    },
+    {
+     "rule": "Pick the collection by the operation you do most.",
+     "why": "`Vec` for almost everything: contiguous memory wins. `VecDeque` for queues, `HashMap` for lookup, `BTreeMap` when you need order or ranges, `BinaryHeap` for a priority queue. A linked list is nearly never the answer."
+    },
+    {
+     "rule": "Keep the default hasher for keys an outsider can choose.",
+     "why": "std's SipHash resists collision attacks on purpose. Switch to `rustc-hash` or `foldhash` for internal keys such as integers and interned IDs, and only when the profile shows hashing."
+    },
+    {
+     "rule": "Sort with `sort_unstable` unless you need equal items kept in order.",
+     "why": "It is faster and allocates nothing. Use `sort_by_cached_key` when computing the key is expensive, and `select_nth_unstable` when you only need the top k."
+    },
+    {
+     "rule": "Set the release profile for shipped binaries.",
+     "why": "One codegen unit and LTO let the compiler optimise across crates, often worth 10 to 20 percent. `panic = \"abort\"` shrinks the binary. All three cost build time, so keep them out of dev.",
+     "lang": "ini",
+     "good": "[profile.release]\nlto = \"fat\"\ncodegen-units = 1\npanic = \"abort\""
+    },
+    {
+     "rule": "Remove bounds checks by restructuring, not with `get_unchecked`.",
+     "why": "Iterate with `iter()`, `zip` and `chunks_exact` and there is no index to check. If you must index, one `assert!(i < v.len())` before the loop often lets the compiler drop the rest."
+    },
+    {
+     "rule": "Try a different allocator only with a benchmark in hand.",
+     "why": "`mimalloc` or `jemalloc` can give a real gain in allocation-heavy, multi-threaded servers, and none in other programs. It is a two-line change, so test it on your workload."
+    }
+   ],
+   "anti": [
+    [
+     "Optimising without a profile",
+     "You make the code worse and the hot spot is somewhere else.",
+     "Profile, fix the top entry, measure again."
+    ],
+    [
+     "Benchmarking a debug build",
+     "The numbers describe a program you will never ship.",
+     "`cargo bench` or `--release`."
+    ],
+    [
+     "`clone()` in a hot loop",
+     "Each one is an allocation plus a copy.",
+     "Borrow, or move the value on its last use."
+    ],
+    [
+     "`Vec<Vec<f64>>` as a matrix",
+     "Every row is its own allocation, so the cache misses on each one.",
+     "One flat `Vec<f64>` indexed by `row * width + col`, or `ndarray`."
+    ],
+    [
+     "`String` keys built per lookup",
+     "Allocating a key just to look something up.",
+     "Look up with `&str`, or intern keys to integers."
+    ],
+    [
+     "`target-cpu=native` in a shipped binary",
+     "It crashes with an illegal instruction on older CPUs.",
+     "Set a baseline such as `x86-64-v3`, or detect features at run time."
+    ]
+   ],
+   "decisions": [
+    [
+     "Iterator chain or `for` loop?",
+     "Whichever reads better. They compile to the same code. Use a loop when you need early exits with complicated state."
+    ],
+    [
+     "criterion or divan?",
+     "criterion: statistics, regression detection, widely used. divan has a nicer attribute API but has not had a release since early 2025."
+    ],
+    [
+     "How do I do SIMD on stable?",
+     "First write a plain loop over slices and check that the compiler vectorises it. If not, use the `wide` crate. `std::simd` is still nightly only."
+    ],
+    [
+     "`SmallVec` or `Vec`?",
+     "`Vec`. Move to `SmallVec` when a profile shows many tiny short-lived vectors, and to `ArrayVec` when there is a hard maximum."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "criterion",
+     "v": "default",
+     "use": "Statistical benchmarks with regression detection."
+    },
+    {
+     "name": "divan",
+     "v": "alt",
+     "use": "Lightweight benchmarks with attribute macros.",
+     "note": "No release since April 2025."
+    },
+    {
+     "name": "samply",
+     "v": "default",
+     "use": "Sampling profiler for macOS, Linux and Windows, viewed in the Firefox profiler."
+    },
+    {
+     "name": "cargo-flamegraph",
+     "v": "default",
+     "use": "Records a profile and draws a flame graph."
+    },
+    {
+     "name": "hashbrown",
+     "v": "default",
+     "use": "The hash map inside std, with extra APIs."
+    },
+    {
+     "name": "rustc-hash",
+     "v": "alt",
+     "use": "Very fast hashing for integer keys.",
+     "note": "Not safe for attacker-chosen keys."
+    },
+    {
+     "name": "foldhash",
+     "v": "alt",
+     "use": "Fast general-purpose hashing with random seeds."
+    },
+    {
+     "name": "ahash",
+     "v": "alt",
+     "use": "Fast hashing with some collision resistance."
+    },
+    {
+     "name": "indexmap",
+     "v": "default",
+     "use": "A hash map that remembers insertion order."
+    },
+    {
+     "name": "arrayvec",
+     "v": "alt",
+     "use": "A fixed-capacity vector that never touches the heap."
+    },
+    {
+     "name": "bumpalo",
+     "v": "niche",
+     "use": "Arena allocation: many small objects freed all at once."
+    },
+    {
+     "name": "memchr",
+     "v": "default",
+     "use": "SIMD byte and substring search."
+    },
+    {
+     "name": "petgraph",
+     "v": "default",
+     "use": "Graph data structures and algorithms."
+    },
+    {
+     "name": "mimalloc",
+     "v": "alt",
+     "use": "Drop-in global allocator."
+    },
+    {
+     "name": "tikv-jemallocator",
+     "v": "alt",
+     "use": "jemalloc as the global allocator, with heap profiling."
+    },
+    {
+     "name": "wide",
+     "v": "default",
+     "use": "Portable SIMD types on stable Rust."
+    },
+    {
+     "name": "cargo-pgo",
+     "v": "niche",
+     "use": "Profile-guided optimisation builds."
+    }
+   ]
+  },
+  {
+   "id": "web",
+   "title": "Web APIs and services",
+   "short": "Web APIs",
+   "group": "What you build",
+   "thesis": "Start with axum on tokio and tower. Keep handlers thin, put cross-cutting work in layers, and send every failure through one error type.",
+   "intro": [
+    "A handler has one job: turn an HTTP request into a call on your domain, and turn the result back into HTTP. If it holds SQL or business rules, you cannot test those without starting a server.",
+    "Axum makes the thin handler natural. Extractors parse and validate the input as typed arguments, your service function does the work, and one `IntoResponse` impl turns any error into a status code."
+   ],
+   "figure": "request",
+   "principles": [
+    [
+     "Handlers are thin.",
+     "Extract, call one service function, map the result. Nothing else."
+    ],
+    [
+     "Cross-cutting behaviour lives in tower layers.",
+     "Tracing, timeouts, auth, compression and limits are written once and apply to every route."
+    ],
+    [
+     "One error type decides every status code.",
+     "Handlers use `?`. The mapping to HTTP is in one place and cannot drift."
+    ],
+    [
+     "Own the edges.",
+     "Timeouts, body limits, shutdown and token validation have defaults you did not choose. Set them on purpose."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Return `Result<T, AppError>` from handlers and implement `IntoResponse` once.",
+     "why": "Every route then gets the same status codes and error body, and internal details never reach the client. Log the full error there, once.",
+     "good": "#[derive(Debug, thiserror::Error)]\nenum AppError {\n    #[error(\"not found\")]\n    NotFound,\n    #[error(transparent)]\n    Internal(#[from] anyhow::Error),\n}\n\nimpl IntoResponse for AppError {\n    fn into_response(self) -> Response {\n        let status = match &self {\n            AppError::NotFound => StatusCode::NOT_FOUND,\n            AppError::Internal(e) => {\n                tracing::error!(error = ?e, \"request failed\");\n                StatusCode::INTERNAL_SERVER_ERROR\n            }\n        };\n        (status, Json(json!({ \"error\": status.canonical_reason() }))).into_response()\n    }\n}"
+    },
+    {
+     "rule": "Keep SQL and business rules out of handlers.",
+     "why": "A service function that takes plain types can be tested with a function call. A handler full of logic needs an HTTP client to test.",
+     "bad": "async fn create(State(db): State<PgPool>, Json(b): Json<NewUser>) -> Response {\n    if b.email.is_empty() { return StatusCode::BAD_REQUEST.into_response(); }\n    sqlx::query!(\"INSERT INTO users ...\").execute(&db).await.unwrap();\n    // 60 more lines\n}",
+     "good": "async fn create(\n    State(app): State<AppState>,\n    Json(body): Json<NewUser>,\n) -> Result<(StatusCode, Json<User>), AppError> {\n    let user = app.users.register(body.try_into()?).await?;\n    Ok((StatusCode::CREATED, Json(user)))\n}"
+    },
+    {
+     "rule": "Make state cheap to clone: pools and clients are already handles.",
+     "why": "Axum clones state for every request. `PgPool` and `reqwest::Client` are `Arc`s inside, so cloning them is a counter bump. Wrap anything else in `Arc`.",
+     "good": "#[derive(Clone)]\nstruct AppState {\n    db: PgPool,\n    http: reqwest::Client,\n    config: Arc<Config>,\n}"
+    },
+    {
+     "rule": "Create one `reqwest::Client` at startup, with a timeout.",
+     "why": "The client owns the connection pool. A new client per request redoes the TLS handshake every time. It also has no overall timeout unless you set one.",
+     "good": "let http = reqwest::Client::builder()\n    .timeout(Duration::from_secs(10))\n    .build()?;"
+    },
+    {
+     "rule": "Stack middleware with `ServiceBuilder` and read it top to bottom.",
+     "why": "Inside `ServiceBuilder` the first layer listed sees the request first. With repeated `.layer()` calls on a router the order is reversed, which is how timeouts end up inside the thing they should wrap.",
+     "good": "let app = Router::new()\n    .route(\"/users/{id}\", get(get_user))\n    .layer(\n        ServiceBuilder::new()\n            .layer(TraceLayer::new_for_http())                 // outermost\n            .layer(TimeoutLayer::new(Duration::from_secs(15)))\n            .layer(CompressionLayer::new()),\n    )\n    .with_state(state);"
+    },
+    {
+     "rule": "Validate input at the extractor, into a type that proves it.",
+     "why": "`Json<T>` already rejects wrong shapes. For field rules, convert the wire type into a domain type with `TryFrom`, or use `garde` or `validator` in a `ValidatedJson` extractor. Handlers then never see bad data."
+    },
+    {
+     "rule": "Shut down gracefully on SIGTERM, with a deadline.",
+     "why": "Containers stop a service with SIGTERM, not Ctrl-C. Without handling it, every deploy cuts off requests in flight. Open WebSocket and SSE connections never finish by themselves, so cap the wait.",
+     "good": "axum::serve(listener, app)\n    .with_graceful_shutdown(shutdown_signal()) // ctrl_c or SIGTERM\n    .await?;"
+    },
+    {
+     "rule": "Set a body size limit that matches each route.",
+     "why": "Axum's default limit is about 2 MB. Raise it on upload routes with `DefaultBodyLimit` and nowhere else, so one client cannot fill your memory."
+    },
+    {
+     "rule": "Configure JWT validation explicitly: algorithm, issuer, audience.",
+     "why": "Accepting whatever algorithm the token names is the classic JWT hole. Pin the algorithm, set the issuer and audience you expect, and take the key from your own config, never from the token."
+    },
+    {
+     "rule": "Test the router in process with `tower::ServiceExt::oneshot`.",
+     "why": "A `Router` is a tower service. You can send it a request and inspect the response with no socket, which makes handler tests as fast as unit tests.",
+     "good": "let res = app\n    .oneshot(Request::get(\"/users/42\").body(Body::empty())?)\n    .await?;\nassert_eq!(res.status(), StatusCode::OK);"
+    }
+   ],
+   "anti": [
+    [
+     "`e.to_string()` in the response body",
+     "Database errors leak table names, queries and hosts.",
+     "A fixed message for the client, the detail in the log."
+    ],
+    [
+     "`.unwrap()` in a handler",
+     "The request dies with a dropped connection and no useful response.",
+     "`?` into `AppError`."
+    ],
+    [
+     "`/:id` paths after moving to axum 0.8",
+     "The syntax is now `/{id}` and `/{*rest}`. Old paths panic at startup.",
+     "Update every route."
+    ],
+    [
+     "A global `Arc<Mutex<AppState>>`",
+     "Every request waits for the same lock.",
+     "Immutable shared state, with locks only around the small parts that change."
+    ],
+    [
+     "No limits on GraphQL queries",
+     "One nested query can ask for the whole database.",
+     "`limit_depth`, `limit_complexity` and a `DataLoader` for N+1."
+    ]
+   ],
+   "decisions": [
+    [
+     "axum or actix-web?",
+     "axum. It shares the tower middleware ecosystem with tonic and hyper, and it is the community default. actix-web is mature and fast, and a fine choice if your team already knows it."
+    ],
+    [
+     "A framework with batteries included?",
+     "`loco` if you want Rails-style conventions: models, jobs, mailers and generators on top of axum and SeaORM."
+    ],
+    [
+     "How do I produce OpenAPI docs?",
+     "`utoipa`, which generates the spec from your types and handlers. `aide` is the alternative for axum."
+    ],
+    [
+     "gRPC?",
+     "`tonic` with `prost`. It is moving under the official gRPC project, whose own `grpc` crate is still a preview."
+    ],
+    [
+     "WebSocket or SSE?",
+     "SSE (`axum::response::Sse`) for server-to-client updates: it is plain HTTP and reconnects by itself. WebSocket when the client talks back often."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "axum",
+     "v": "default",
+     "use": "Web framework: routing, extractors, responses, WebSocket and SSE."
+    },
+    {
+     "name": "tower",
+     "v": "default",
+     "use": "The `Service` and `Layer` traits that middleware is built from."
+    },
+    {
+     "name": "tower-http",
+     "v": "default",
+     "use": "Ready-made layers: tracing, timeout, CORS, compression, body limits."
+    },
+    {
+     "name": "actix-web",
+     "v": "alt",
+     "use": "Mature, fast web framework with its own middleware system."
+    },
+    {
+     "name": "loco-rs",
+     "v": "alt",
+     "use": "Rails-style framework on top of axum."
+    },
+    {
+     "name": "rocket",
+     "v": "niche",
+     "use": "Macro-heavy, friendly framework.",
+     "note": "Development is intermittent."
+    },
+    {
+     "name": "salvo",
+     "v": "niche",
+     "use": "Framework with built-in OpenAPI and ACME."
+    },
+    {
+     "name": "poem",
+     "v": "avoid",
+     "use": "Framework with OpenAPI derive.",
+     "note": "No release since July 2025. Fine for existing code."
+    },
+    {
+     "name": "reqwest",
+     "v": "default",
+     "use": "HTTP client.",
+     "note": "0.13 uses rustls by default, and `json` is an opt-in feature."
+    },
+    {
+     "name": "hyper",
+     "v": "niche",
+     "use": "The HTTP implementation under axum and reqwest. Use it directly only for custom protocols."
+    },
+    {
+     "name": "tonic",
+     "v": "default",
+     "use": "gRPC server and client."
+    },
+    {
+     "name": "prost",
+     "v": "default",
+     "use": "Protocol Buffers code generation."
+    },
+    {
+     "name": "async-graphql",
+     "v": "default",
+     "use": "GraphQL server with axum integration."
+    },
+    {
+     "name": "utoipa",
+     "v": "default",
+     "use": "OpenAPI spec generated from code."
+    },
+    {
+     "name": "aide",
+     "v": "niche",
+     "use": "Another code-first OpenAPI generator for axum."
+    },
+    {
+     "name": "jsonwebtoken",
+     "v": "default",
+     "use": "JWT signing and validation.",
+     "note": "v12 needs a crypto backend feature: `aws_lc_rs` or `rust_crypto`."
+    },
+    {
+     "name": "tower-sessions",
+     "v": "default",
+     "use": "Server-side sessions as a tower layer."
+    },
+    {
+     "name": "oauth2",
+     "v": "default",
+     "use": "OAuth 2 client flows. Use `openidconnect` for OIDC."
+    },
+    {
+     "name": "garde",
+     "v": "default",
+     "use": "Derive-based input validation. `validator` is the older alternative."
+    },
+    {
+     "name": "tower_governor",
+     "v": "alt",
+     "use": "Rate limiting as a tower layer."
+    }
+   ]
+  },
+  {
+   "id": "data",
+   "title": "Data and persistence",
+   "short": "Data",
+   "group": "What you build",
+   "thesis": "Let the database and the compiler check each other. Write real SQL that is verified at build time, and use types that cannot hold a wrong value.",
+   "intro": [
+    "The classic data bug is a query that compiles and then fails in production because someone renamed a column. `sqlx::query!` connects to your schema at build time, so the rename becomes a compile error on your machine.",
+    "The same goes for values. Money in an `f64` loses cents, a local time without a zone is ambiguous twice a year, and a random UUID scatters inserts across the index. Each has a type that fixes it."
+   ],
+   "principles": [
+    [
+     "One pool per process.",
+     "Create it in `main` and clone the handle. A pool per request is no pool."
+    ],
+    [
+     "Transactions are short.",
+     "Do network calls before you open one. An open transaction holds locks and a connection."
+    ],
+    [
+     "Types match the domain.",
+     "`Decimal` for money, UTC instants for time, UUIDv7 for keys."
+    ],
+    [
+     "Anything you write to disk needs a version.",
+     "The format will outlive the code that wrote it."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Write SQL as a checked static string. Never build it with `format!`.",
+     "why": "Bound parameters cannot become SQL text, which removes injection. `query_as!` also checks column names and types against the real schema. Commit the `.sqlx` directory from `cargo sqlx prepare` so builds work offline.",
+     "bad": "let q = format!(\"SELECT * FROM users WHERE email = '{email}'\");\nsqlx::query(&q).fetch_one(&pool).await?;",
+     "good": "let user = sqlx::query_as!(\n    User,\n    \"SELECT id, email, created_at FROM users WHERE email = $1\",\n    email,\n)\n.fetch_optional(&pool)\n.await?;"
+    },
+    {
+     "rule": "Wrap every multi-statement write in a transaction and commit explicitly.",
+     "why": "A transaction that is dropped rolls back, so an early `?` return leaves the database clean. Forgetting `commit()` also rolls back, which is the safe way to fail.",
+     "good": "let mut tx = pool.begin().await?;\nsqlx::query!(\"UPDATE accounts SET balance = balance - $1 WHERE id = $2\", amount, from)\n    .execute(&mut *tx).await?;\nsqlx::query!(\"UPDATE accounts SET balance = balance + $1 WHERE id = $2\", amount, to)\n    .execute(&mut *tx).await?;\ntx.commit().await?;"
+    },
+    {
+     "rule": "Embed migrations and never edit one that has run.",
+     "why": "Databases that already applied the old version will not see your edit, so environments drift apart silently. Add a new migration instead.",
+     "good": "sqlx::migrate!(\"./migrations\").run(&pool).await?;"
+    },
+    {
+     "rule": "Store money as `rust_decimal::Decimal`, or as integer cents.",
+     "why": "`0.1 + 0.2` is not `0.3` in binary floating point. Serialise decimals as strings in JSON so the client cannot round them either.",
+     "bad": "struct Invoice { total: f64 }",
+     "good": "struct Invoice {\n    #[serde(with = \"rust_decimal::serde::str\")]\n    total: Decimal,\n}"
+    },
+    {
+     "rule": "Store instants in UTC and apply a time zone only for display.",
+     "why": "A local time without its zone is ambiguous when clocks change. Use `jiff` in new code: it ships the time zone database and its arithmetic knows about daylight saving."
+    },
+    {
+     "rule": "Use UUIDv7 for primary keys.",
+     "why": "v7 IDs start with a timestamp, so new rows land next to each other in the index instead of on random pages. The trade-off is that an ID reveals when it was made.",
+     "good": "let id = Uuid::now_v7(); // uuid = { features = [\"v7\"] }"
+    },
+    {
+     "rule": "Turn rows into domain types at the repository boundary.",
+     "why": "A struct that derives `FromRow` mirrors a table. If handlers use it directly, every schema change ripples through the whole program. Convert once, where the data enters."
+    },
+    {
+     "rule": "Use `#[serde(deny_unknown_fields)]` on config, and `#[serde(default)]` on things that evolve.",
+     "why": "A typo in a config key should fail at startup, not be ignored. Messages from other services should tolerate new fields, so there you want the opposite."
+    },
+    {
+     "rule": "Put a version in front of any binary format you persist.",
+     "why": "One byte lets future code recognise old data and migrate it. Use `postcard` for compact Rust-to-Rust data: it has a written, stable wire format."
+    }
+   ],
+   "anti": [
+    [
+     "N+1 queries",
+     "One query for the list, then one per row. Fast with 10 rows, a timeout with 10,000.",
+     "A join, or `WHERE id = ANY($1)`."
+    ],
+    [
+     "Holding a transaction across an HTTP call",
+     "Locks and a pooled connection stay busy for as long as the remote takes.",
+     "Call first, then open the transaction."
+    ],
+    [
+     "`f64` for money",
+     "Rounding errors add up and reconciliations fail by a cent.",
+     "`Decimal` or integer minor units."
+    ],
+    [
+     "An ORM entity as the API response",
+     "Your database schema becomes your public contract.",
+     "A separate response type with `From`."
+    ],
+    [
+     "New work on `bincode` or `sled`",
+     "`bincode` is archived and its 3.0 release is a deliberate compile error. `sled` has been in beta for years with a format change pending.",
+     "`postcard` and `redb`."
+    ]
+   ],
+   "decisions": [
+    [
+     "sqlx, diesel or SeaORM?",
+     "`sqlx` if you like writing SQL and want it checked. `diesel` if you prefer a typed query builder and the strongest compile-time guarantees. `sea-orm` if you want entities and relations in the ActiveRecord style."
+    ],
+    [
+     "chrono, time or jiff?",
+     "`jiff` for new code that touches time zones. `chrono` when a dependency such as `sqlx` needs it: `sqlx` has no `jiff` feature yet."
+    ],
+    [
+     "Which embedded store?",
+     "SQLite through `rusqlite` when you want queries. `redb` for a pure-Rust key-value store. `rocksdb` when you need its write throughput and accept a C++ build."
+    ],
+    [
+     "Which binary format?",
+     "`postcard` between Rust programs. Protobuf (`prost`) across languages. `rkyv` when you must read huge data with no decoding step."
+    ],
+    [
+     "Which Redis client?",
+     "`redis` with a `ConnectionManager` created once. `fred` has had no release since early 2025."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "sqlx",
+     "v": "default",
+     "use": "Async SQL with queries checked against the schema at build time.",
+     "note": "0.9: runtime and driver are opt-in features."
+    },
+    {
+     "name": "diesel",
+     "v": "default",
+     "use": "Typed query builder and ORM. Async through `diesel-async`."
+    },
+    {
+     "name": "sea-orm",
+     "v": "alt",
+     "use": "Entity-based async ORM built on sqlx."
+    },
+    {
+     "name": "tokio-postgres",
+     "v": "alt",
+     "use": "Low-level Postgres driver with pipelining."
+    },
+    {
+     "name": "rusqlite",
+     "v": "default",
+     "use": "SQLite bindings."
+    },
+    {
+     "name": "redis",
+     "v": "default",
+     "use": "Redis and Valkey client."
+    },
+    {
+     "name": "fred",
+     "v": "avoid",
+     "use": "Alternative Redis client.",
+     "note": "No release since February 2025."
+    },
+    {
+     "name": "redb",
+     "v": "default",
+     "use": "Embedded ACID key-value store in pure Rust."
+    },
+    {
+     "name": "rocksdb",
+     "v": "alt",
+     "use": "Bindings to RocksDB for write-heavy storage."
+    },
+    {
+     "name": "fjall",
+     "v": "niche",
+     "use": "LSM-tree key-value store in pure Rust."
+    },
+    {
+     "name": "turso",
+     "v": "niche",
+     "use": "SQLite rewritten in Rust.",
+     "note": "Pre-1.0."
+    },
+    {
+     "name": "sled",
+     "v": "avoid",
+     "use": "Embedded store.",
+     "note": "Still beta. On-disk format will change."
+    },
+    {
+     "name": "serde",
+     "v": "default",
+     "use": "The serialisation framework everything plugs into."
+    },
+    {
+     "name": "serde_json",
+     "v": "default",
+     "use": "JSON."
+    },
+    {
+     "name": "postcard",
+     "v": "default",
+     "use": "Compact binary format with a stable spec."
+    },
+    {
+     "name": "rkyv",
+     "v": "alt",
+     "use": "Zero-copy deserialisation."
+    },
+    {
+     "name": "bincode",
+     "v": "avoid",
+     "use": "Old binary format.",
+     "note": "Archived. Pin 2.x only to read old data."
+    },
+    {
+     "name": "jiff",
+     "v": "default",
+     "use": "Dates, times, zones and spans."
+    },
+    {
+     "name": "chrono",
+     "v": "alt",
+     "use": "Long-established date and time crate with the widest integration."
+    },
+    {
+     "name": "rust_decimal",
+     "v": "default",
+     "use": "Exact decimal numbers for money."
+    },
+    {
+     "name": "uuid",
+     "v": "default",
+     "use": "UUIDs, including time-ordered v7."
+    }
+   ]
+  },
+  {
+   "id": "network",
+   "title": "Networking, parsing and cryptography",
+   "short": "Network and crypto",
+   "group": "What you build",
+   "thesis": "Every byte from the wire is hostile until it has been bounded, parsed and turned into a type. And never write your own cryptography.",
+   "intro": [
+    "A length field of `0xFFFFFFFF` in a 12-byte packet is the oldest attack there is. If your code reads the length and allocates, the peer has just taken 4 GB of your memory with twelve bytes. Check the number against a maximum first.",
+    "Cryptography fails the opposite way: silently. Code that compares two MACs with `==` passes every test and leaks the secret through timing. So the rule for crypto is to use the audited crate, and use it the way its docs say."
+   ],
+   "principles": [
+    [
+     "Parse at the edge, into domain types.",
+     "Wire structs carry offsets, tags and version bytes. Convert once and keep those details out of your logic."
+    ],
+    [
+     "Borrow from the input.",
+     "A parser that returns `&str` slices of its input allocates nothing. Copy only what you keep."
+    ],
+    [
+     "One TLS stack, one crypto provider.",
+     "Mixing rustls with OpenSSL, or two providers, doubles the build and the attack surface."
+    ],
+    [
+     "Secrets get special handling.",
+     "Compare them in constant time, wipe them on drop, and keep them out of `Debug` output."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Check every length from the peer against a maximum before allocating.",
+     "why": "The peer picks the number. Several QUIC advisories in 2026 were unbounded buffering from exactly this.",
+     "bad": "let len = u32::from_be_bytes(header) as usize;\nlet mut body = vec![0u8; len]; // peer chooses how much you allocate",
+     "good": "const MAX_FRAME: usize = 1 << 20;\n\nlet len = u32::from_be_bytes(header) as usize;\nif len > MAX_FRAME { return Err(ProtoError::FrameTooLarge(len)); }\nlet mut body = vec![0u8; len];"
+    },
+    {
+     "rule": "Read fixed-layout structs from bytes with `zerocopy`, never a pointer cast.",
+     "why": "A pointer cast skips the alignment, size and padding checks, so short or misaligned input is undefined behaviour. `zerocopy` proves those at compile time and returns an error on short input.",
+     "bad": "let hdr = unsafe { &*(buf.as_ptr() as *const Header) };",
+     "good": "#[derive(FromBytes, KnownLayout, Immutable)]\n#[repr(C)]\nstruct Header { kind: u8, flags: u8, len: U16<BigEndian> }\n\nlet (hdr, rest) = Header::ref_from_prefix(buf).map_err(|_| ProtoError::Short)?;"
+    },
+    {
+     "rule": "Use rustls for TLS, with the default `aws-lc-rs` provider.",
+     "why": "rustls is memory-safe, drops obsolete protocol versions and is what reqwest, hyper and quinn use. `aws-lc-rs` needs a C compiler to build. Fall back to `ring` only if that fails on your target, and to `native-tls` only when policy requires the operating system's TLS."
+    },
+    {
+     "rule": "Never disable certificate verification to make something work.",
+     "why": "With verification off, anyone on the network path can be your server. For tests, add your test CA to the root store. Grep for `danger` in review."
+    },
+    {
+     "rule": "Hash passwords with Argon2id and a random salt per password.",
+     "why": "SHA-256 is built to be fast, so a GPU tries billions of guesses per second. Argon2id is built to be slow and memory-hungry. Run it in `spawn_blocking`: it takes tens of milliseconds on purpose.",
+     "good": "use argon2::{Argon2, PasswordHasher, PasswordVerifier, password_hash::{SaltString, PasswordHash}};\n\nlet salt = SaltString::generate(&mut OsRng);\nlet hash = Argon2::default().hash_password(password, &salt)?.to_string();\n\nlet parsed = PasswordHash::new(&hash)?;\nArgon2::default().verify_password(password, &parsed)?;"
+    },
+    {
+     "rule": "Compare secrets in constant time.",
+     "why": "`==` stops at the first byte that differs, so response time tells an attacker how many leading bytes were right.",
+     "bad": "if provided_token == expected_token { /* ... */ }",
+     "good": "use subtle::ConstantTimeEq;\n\nif provided_token.ct_eq(expected_token).into() { /* ... */ }"
+    },
+    {
+     "rule": "Wrap secrets so they are wiped on drop and never printed.",
+     "why": "Freed memory keeps its contents, and a derived `Debug` will happily write a key into your logs. `secrecy::SecretString` zeroes on drop and prints `[REDACTED]`."
+    },
+    {
+     "rule": "Use an AEAD and never reuse a nonce with the same key.",
+     "why": "`aes-gcm` and `chacha20poly1305` give you encryption and tamper detection together. Reusing a nonce with either one breaks both. Generate nonces randomly or from a counter you persist."
+    },
+    {
+     "rule": "Write parsers with combinators, and fuzz them.",
+     "why": "Hand-rolled index arithmetic over bytes is where the panics and overflows live. `winnow` handles text and binary input with no copying. A parser of untrusted input should have a `cargo fuzz` target."
+    }
+   ],
+   "anti": [
+    [
+     "Rolling your own crypto",
+     "It passes every test you can think of and fails against an attacker.",
+     "RustCrypto crates, `aws-lc-rs`, rustls."
+    ],
+    [
+     "Fast hashes for passwords",
+     "MD5 and SHA-2 are brute-forced at billions per second.",
+     "`argon2`."
+    ],
+    [
+     "`danger_accept_invalid_certs(true)`",
+     "Removes the whole point of TLS.",
+     "Trust the right CA."
+    ],
+    [
+     "Trusting `Content-Length` or any length prefix",
+     "Memory exhaustion in one packet.",
+     "A maximum, checked first."
+    ],
+    [
+     "Logging request bodies and headers wholesale",
+     "Tokens and passwords end up in your log store.",
+     "Log chosen fields. Wrap secrets in `secrecy`."
+    ]
+   ],
+   "decisions": [
+    [
+     "Which parser library?",
+     "`winnow` by default. `chumsky` when you need error recovery and good messages, as in a language. `pest` if you want the grammar in its own file. `logos` for the lexer. `nom` has had no release since January 2025."
+    ],
+    [
+     "`zerocopy`, `bytemuck` or `binrw`?",
+     "`zerocopy` for fixed layouts you read in place. `binrw` for formats with magic numbers, offsets and conditionals. `bytemuck` for simple plain-data casts, common in graphics."
+    ],
+    [
+     "QUIC, or peer-to-peer?",
+     "`quinn` for plain QUIC between hosts you can address. `iroh` when peers sit behind NAT and you dial them by public key. `libp2p` when you need its protocol ecosystem."
+    ],
+    [
+     "rustls or native-tls?",
+     "rustls. It can still use the operating system's trust store through `rustls-platform-verifier`."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "rustls",
+     "v": "default",
+     "use": "TLS in pure Rust."
+    },
+    {
+     "name": "aws-lc-rs",
+     "v": "default",
+     "use": "Crypto provider for rustls, with post-quantum key exchange."
+    },
+    {
+     "name": "ring",
+     "v": "alt",
+     "use": "Fallback crypto provider.",
+     "note": "No release since March 2025."
+    },
+    {
+     "name": "native-tls",
+     "v": "niche",
+     "use": "TLS through the operating system's stack."
+    },
+    {
+     "name": "quinn",
+     "v": "default",
+     "use": "QUIC transport."
+    },
+    {
+     "name": "h3",
+     "v": "niche",
+     "use": "HTTP/3 on top of quinn.",
+     "note": "Still labelled experimental."
+    },
+    {
+     "name": "iroh",
+     "v": "alt",
+     "use": "Peer-to-peer connections dialled by public key, with hole punching."
+    },
+    {
+     "name": "libp2p",
+     "v": "alt",
+     "use": "Modular peer-to-peer stack."
+    },
+    {
+     "name": "hickory-resolver",
+     "v": "niche",
+     "use": "DNS resolver in pure Rust."
+    },
+    {
+     "name": "argon2",
+     "v": "default",
+     "use": "Password hashing."
+    },
+    {
+     "name": "sha2",
+     "v": "default",
+     "use": "SHA-256 and SHA-512. `blake3` when you want speed and control both ends."
+    },
+    {
+     "name": "chacha20poly1305",
+     "v": "default",
+     "use": "Authenticated encryption. `aes-gcm` is the alternative."
+    },
+    {
+     "name": "subtle",
+     "v": "default",
+     "use": "Constant-time comparison."
+    },
+    {
+     "name": "zeroize",
+     "v": "default",
+     "use": "Wipes memory on drop."
+    },
+    {
+     "name": "secrecy",
+     "v": "default",
+     "use": "Secret wrapper types that redact themselves."
+    },
+    {
+     "name": "winnow",
+     "v": "default",
+     "use": "Parser combinators for text and binary."
+    },
+    {
+     "name": "chumsky",
+     "v": "alt",
+     "use": "Parser combinators with error recovery."
+    },
+    {
+     "name": "pest",
+     "v": "alt",
+     "use": "PEG parser generated from a grammar file."
+    },
+    {
+     "name": "logos",
+     "v": "default",
+     "use": "Fast lexer derived from an enum."
+    },
+    {
+     "name": "nom",
+     "v": "niche",
+     "use": "The older combinator library `winnow` forked from.",
+     "note": "Development has slowed."
+    },
+    {
+     "name": "zerocopy",
+     "v": "default",
+     "use": "Checked casts between bytes and structs."
+    },
+    {
+     "name": "binrw",
+     "v": "alt",
+     "use": "Declarative reading and writing of binary formats."
+    }
+   ]
+  },
+  {
+   "id": "cli",
+   "title": "CLI, terminal and desktop apps",
+   "short": "CLI and GUI",
+   "group": "What you build",
+   "thesis": "A command-line tool lives in pipes: data goes to stdout, messages go to stderr, and the exit code is part of the API. Put the real logic in a library so any front end can call it.",
+   "intro": [
+    "Run `mytool list | grep foo`. If `mytool` prints `Loading...` to stdout, `grep` reads it as data. If it prints colours, `grep` sees escape codes. Tools that behave in pipes check whether they are talking to a terminal and keep stdout clean.",
+    "Desktop apps face a different question: which toolkit. No Rust GUI toolkit has reached the maturity of Qt or SwiftUI, so choose by what you need today and keep the UI layer thin enough to swap."
+   ],
+   "principles": [
+    [
+     "stdout is for data, stderr is for people.",
+     "Progress bars, warnings and prompts go to stderr so scripts can consume the output."
+    ],
+    [
+     "Parse arguments once, into a typed struct.",
+     "After `main`, no code should look at strings from the command line or the environment."
+    ],
+    [
+     "Logic lives in a crate with no UI imports.",
+     "The CLI, the TUI and the GUI are shells around the same library, and that library is what you test."
+    ],
+    [
+     "Undo what you do to the terminal.",
+     "Raw mode and the alternate screen must be restored on every exit path, including a panic."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Parse arguments with clap's derive API.",
+     "why": "You get `--help`, `--version`, validation, suggestions for typos and exit code 2 for bad usage. Doc comments become the help text.",
+     "good": "/// Sync a folder to a bucket\n#[derive(clap::Parser)]\n#[command(version)]\nstruct Cli {\n    /// Folder to upload\n    source: PathBuf,\n    /// Show what would change without uploading\n    #[arg(long)]\n    dry_run: bool,\n    #[arg(long, env = \"SYNC_BUCKET\")]\n    bucket: String,\n}"
+    },
+    {
+     "rule": "Keep `main` thin: call `run()`, print the error once, return an exit code.",
+     "why": "One place decides what the user sees and what scripts get. `{:#}` on an `anyhow::Error` prints the whole chain on one line.",
+     "good": "fn main() -> ExitCode {\n    match run(Cli::parse()) {\n        Ok(()) => ExitCode::SUCCESS,\n        Err(e) => {\n            eprintln!(\"error: {e:#}\");\n            ExitCode::FAILURE\n        }\n    }\n}"
+    },
+    {
+     "rule": "Check `is_terminal()` before printing colours, progress or prompts.",
+     "why": "`std::io::IsTerminal` tells you whether a person is watching. `anstream` and `owo-colors` do this for colour and also honour `NO_COLOR`. `indicatif` hides its bars when stderr is not a terminal.",
+     "bad": "println!(\"\\x1b[32mdone\\x1b[0m\"); // escape codes land in files and pipes",
+     "good": "use std::io::IsTerminal;\n\nif std::io::stderr().is_terminal() {\n    eprintln!(\"{}\", \"done\".green());\n}"
+    },
+    {
+     "rule": "Layer configuration: flags beat environment, environment beats file, file beats defaults.",
+     "why": "Users need to know which source wins, and they expect that order. Load everything into one typed struct with serde. clap covers flags and environment. `figment` or `config` merge in the file."
+    },
+    {
+     "rule": "Handle a closed pipe without panicking.",
+     "why": "`mytool | head -1` closes stdout early and `println!` panics on the next write. Write with `writeln!` to a locked stdout and exit quietly on `BrokenPipe`."
+    },
+    {
+     "rule": "In a TUI, use `ratatui::init()` and `restore()`, and never block the draw loop.",
+     "why": "`init()` enters raw mode and installs a panic hook that puts the terminal back. Slow work goes to a thread or task that reports over a channel, so keys and redraws stay responsive.",
+     "good": "let mut terminal = ratatui::init();\nlet result = App::new().run(&mut terminal);\nratatui::restore();\nresult"
+    },
+    {
+     "rule": "Give Tauri windows the smallest set of capabilities, and validate every command in Rust.",
+     "why": "The web view runs JavaScript, possibly from dependencies you did not read. Treat each command it can call as a public API under attack."
+    },
+    {
+     "rule": "Test a CLI by running the binary.",
+     "why": "`assert_cmd` runs the real program and checks output and exit code. `insta` or `trycmd` snapshot the text so a changed message shows up as a diff.",
+     "good": "Command::cargo_bin(\"mytool\")?\n    .args([\"list\", \"--json\"])\n    .assert()\n    .success()\n    .stdout(predicate::str::contains(\"\\\"items\\\"\"));"
+    },
+    {
+     "rule": "Ship with cargo-dist.",
+     "why": "`dist init` writes a CI workflow that builds every target and publishes archives, checksums and installers to a GitHub release. Hand-written release scripts rot."
+    }
+   ],
+   "anti": [
+    [
+     "Status messages on stdout",
+     "They corrupt the data a script is reading.",
+     "stderr."
+    ],
+    [
+     "Hand-parsing `std::env::args()`",
+     "No help, no validation, wrong exit codes.",
+     "clap."
+    ],
+    [
+     "`std::env::var` calls scattered through the code",
+     "Nobody can list the settings, and precedence is an accident.",
+     "One config struct loaded at startup."
+    ],
+    [
+     "Business logic in button callbacks",
+     "It cannot be tested without a window or reused by the CLI.",
+     "A UI-free crate."
+    ],
+    [
+     "An unpinned pre-1.0 GUI toolkit",
+     "A minor release rewrites your widget tree.",
+     "Pin the exact version and upgrade on purpose."
+    ]
+   ],
+   "decisions": [
+    [
+     "Which GUI toolkit?",
+     "Tauri if your team builds web UIs, or you need mobile. egui for internal tools and debug panels. Slint for polished product UI or embedded screens: check its licence first. iced for an all-Rust app in the Elm style. Dioxus for one React-like codebase across web, desktop and mobile."
+    ],
+    [
+     "clap or something lighter?",
+     "clap, unless the tool has three flags and startup size matters. Then `lexopt` or `pico-args`."
+    ],
+    [
+     "`figment` or `config`?",
+     "Check their latest releases first: `figment` has had none since May 2024. For one file plus the environment, serde with `toml` and clap's `env` is enough."
+    ],
+    [
+     "Is Tauri ready for mobile?",
+     "Usable, with gaps. Check that each plugin you need supports iOS and Android before you commit."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "clap",
+     "v": "default",
+     "use": "Argument parsing.",
+     "note": "`clap_complete` and `clap_mangen` generate completions and man pages."
+    },
+    {
+     "name": "ratatui",
+     "v": "default",
+     "use": "Terminal user interfaces."
+    },
+    {
+     "name": "crossterm",
+     "v": "default",
+     "use": "Cross-platform terminal control, the default ratatui backend."
+    },
+    {
+     "name": "indicatif",
+     "v": "default",
+     "use": "Progress bars and spinners on stderr."
+    },
+    {
+     "name": "anstream",
+     "v": "default",
+     "use": "Output streams that strip colour when not on a terminal."
+    },
+    {
+     "name": "owo-colors",
+     "v": "alt",
+     "use": "Colour methods on any value.",
+     "note": "Enable `supports-colors` for terminal detection."
+    },
+    {
+     "name": "dialoguer",
+     "v": "alt",
+     "use": "Prompts, confirmations and selections. `inquire` is similar."
+    },
+    {
+     "name": "figment",
+     "v": "alt",
+     "use": "Layered configuration.",
+     "note": "No release since May 2024."
+    },
+    {
+     "name": "config",
+     "v": "alt",
+     "use": "Layered configuration from files and environment."
+    },
+    {
+     "name": "directories",
+     "v": "default",
+     "use": "The right config, cache and data folders on each platform."
+    },
+    {
+     "name": "assert_cmd",
+     "v": "default",
+     "use": "Runs your binary in tests."
+    },
+    {
+     "name": "cargo-dist",
+     "v": "default",
+     "use": "Release builds, installers and CI workflow.",
+     "note": "The installed binary is named `dist`."
+    },
+    {
+     "name": "tauri",
+     "v": "default",
+     "use": "Desktop and mobile apps with a web front end and a Rust back end."
+    },
+    {
+     "name": "egui",
+     "v": "default",
+     "use": "Immediate-mode GUI for tools. `eframe` is its app wrapper."
+    },
+    {
+     "name": "slint",
+     "v": "alt",
+     "use": "Declarative GUI for desktop and embedded.",
+     "note": "GPL, a royalty-free licence with conditions, or commercial."
+    },
+    {
+     "name": "iced",
+     "v": "alt",
+     "use": "Elm-style native GUI.",
+     "note": "Describes itself as experimental."
+    },
+    {
+     "name": "dioxus",
+     "v": "alt",
+     "use": "React-style UI for web, desktop and mobile."
+    },
+    {
+     "name": "gpui",
+     "v": "niche",
+     "use": "The GPU-accelerated toolkit behind the Zed editor."
+    },
+    {
+     "name": "xilem",
+     "v": "niche",
+     "use": "Experimental reactive GUI from the Linebender project."
+    }
+   ]
+  },
+  {
+   "id": "wasm",
+   "title": "WebAssembly",
+   "short": "WebAssembly",
+   "group": "What you build",
+   "thesis": "WebAssembly has two real costs: calls across the boundary and bytes shipped. Keep the boundary coarse, and measure the binary before you try to shrink it.",
+   "intro": [
+    "Calling JavaScript from Rust once is cheap. Calling it for each of 50,000 points on a canvas is not: every call converts arguments and leaves the WebAssembly engine. Build the whole frame in Rust and hand it over in one call, and the same code runs ten times faster.",
+    "There are also now two different WebAssembly worlds. In the browser you target `wasm32-unknown-unknown` and talk to JavaScript through `wasm-bindgen`. On servers and in plugin systems you build WASI components and run them in Wasmtime."
+   ],
+   "principles": [
+    [
+     "Keep the seam narrow and coarse.",
+     "A few calls that carry a lot of data beat many calls that carry a little."
+    ],
+    [
+     "Measure size, then cut.",
+     "`twiggy` shows what is in the binary. The culprit is usually formatting and panic machinery, not your code."
+    ],
+    [
+     "The host owns the event loop.",
+     "In a browser there is no tokio. Futures are driven by the JavaScript event loop through `wasm-bindgen-futures`."
+    ],
+    [
+     "Pin everything.",
+     "The `wasm-bindgen` crate and its CLI must be the exact same version, and the UI frameworks are pre-1.0."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Batch work across the JavaScript boundary.",
+     "why": "Each crossing marshals its arguments. Pass one slice or typed array instead of calling per element.",
+     "bad": "for p in &points {\n    ctx.fill_rect(p.x, p.y, 1.0, 1.0); // 50,000 crossings\n}",
+     "good": "let pixels: Vec<u8> = rasterize(&points);          // all in Rust\nlet image = ImageData::new_with_u8_clamped_array(Clamped(&pixels), width)?;\nctx.put_image_data(&image, 0.0, 0.0)?;             // one crossing"
+    },
+    {
+     "rule": "Set a size-focused release profile and run `wasm-opt`.",
+     "why": "These settings commonly halve the binary. Try both `s` and `z`: `s` is sometimes smaller.",
+     "lang": "ini",
+     "good": "[profile.release]\nopt-level = \"s\"\nlto = true\ncodegen-units = 1\npanic = \"abort\"\nstrip = true\n\n# then:  wasm-opt -Os -o out.wasm in.wasm"
+    },
+    {
+     "rule": "Pin `wasm-bindgen` and `wasm-bindgen-cli` to the same exact version.",
+     "why": "The CLI writes glue code that must match the library's internal schema. A mismatch fails the build with a confusing error. Tools like Trunk manage this for you.",
+     "lang": "ini",
+     "good": "[dependencies]\nwasm-bindgen = \"=0.2.130\"\n\n# cargo install wasm-bindgen-cli --version 0.2.130 --locked"
+    },
+    {
+     "rule": "Pass structured data with `serde-wasm-bindgen`, not JSON strings.",
+     "why": "It converts directly between Rust types and JavaScript values, which is smaller and usually faster than serialising to a string and parsing it again."
+    },
+    {
+     "rule": "Enable only the `web-sys` features you use.",
+     "why": "Every browser API is behind a Cargo feature, and each one adds binding code to your binary."
+    },
+    {
+     "rule": "Use `wasm-bindgen-futures` in the browser. No tokio, no threads by default.",
+     "why": "`wasm32-unknown-unknown` has no threads and no blocking. `spawn_local` schedules a future on the browser's event loop. Any dependency that needs tokio's runtime will not compile."
+    },
+    {
+     "rule": "In Wasmtime, build the `Engine` and compile each component once. Create a `Store` per request.",
+     "why": "Compilation is the expensive step and the result is made to be shared. A `Store` holds one instance's state and is cheap. For untrusted code, also set fuel or epoch limits and memory limits on the store."
+    },
+    {
+     "rule": "Build portable server-side modules as WASI components with WIT interfaces.",
+     "why": "A component declares typed imports and exports, so hosts in any language can load it. WASI 0.3, ratified in June 2026, adds native async. Check which WASI version your runtime supports before you choose a target."
+    }
+   ],
+   "anti": [
+    [
+     "Per-element JavaScript calls in a loop",
+     "Boundary overhead dominates the run time.",
+     "One call with a buffer."
+    ],
+    [
+     "Shipping a debug or unoptimised build",
+     "Megabytes of download for kilobytes of logic.",
+     "Release profile, `wasm-opt`, then measure."
+    ],
+    [
+     "`format!` and `unwrap()` throughout size-critical code",
+     "They drag in the formatting and panic machinery.",
+     "Simple error enums and `Option` handling."
+    ],
+    [
+     "A Wasmtime `Engine` per request",
+     "You pay full compilation on every call.",
+     "Compile once at startup."
+    ],
+    [
+     "`wee_alloc`",
+     "Unmaintained, with a known memory leak.",
+     "The default allocator."
+    ],
+    [
+     "Tracking a framework's git `main`",
+     "Your build breaks on someone else's Tuesday.",
+     "A pinned crates.io release."
+    ]
+   ],
+   "decisions": [
+    [
+     "Leptos, Dioxus or Yew?",
+     "Leptos for a web-first app with server rendering and fine-grained reactivity. Dioxus if you want one codebase for web, desktop and mobile. Yew if you prefer its component model: it is stable, but slower moving."
+    ],
+    [
+     "`wasm-pack` or `wasm-bindgen-cli`?",
+     "Trunk or `cargo-leptos` for apps, since they run the CLI for you. `wasm-pack` when you publish an npm package."
+    ],
+    [
+     "Which target?",
+     "`wasm32-unknown-unknown` for browsers and JavaScript-hosted edge runtimes. `wasm32-wasip2` for components on Wasmtime today."
+    ],
+    [
+     "Wasmtime or Wasmer?",
+     "Wasmtime. It is the reference runtime for the component model and WASI."
+    ],
+    [
+     "Rust on Cloudflare Workers?",
+     "It works through `workers-rs`, and the project itself warns of rough edges: D1 is alpha and Queues are beta. Choose it when the logic is already in Rust."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "wasm-bindgen",
+     "v": "default",
+     "use": "Bindings between Rust and JavaScript."
+    },
+    {
+     "name": "web-sys",
+     "v": "default",
+     "use": "Typed browser APIs. `js-sys` covers JavaScript built-ins."
+    },
+    {
+     "name": "wasm-bindgen-futures",
+     "v": "default",
+     "use": "Bridges Rust futures and JavaScript promises."
+    },
+    {
+     "name": "serde-wasm-bindgen",
+     "v": "default",
+     "use": "Converts Rust types to JavaScript values through serde.",
+     "note": "No release since February 2024."
+    },
+    {
+     "name": "gloo",
+     "v": "alt",
+     "use": "Friendlier wrappers over `web-sys`: timers, events, storage, fetch."
+    },
+    {
+     "name": "trunk",
+     "v": "default",
+     "use": "Bundler and dev server for client-side apps."
+    },
+    {
+     "name": "wasm-pack",
+     "v": "alt",
+     "use": "Builds and packages a crate for npm."
+    },
+    {
+     "name": "leptos",
+     "v": "default",
+     "use": "Full-stack web framework with signals and server rendering.",
+     "note": "Pre-1.0. Pin it."
+    },
+    {
+     "name": "dioxus",
+     "v": "alt",
+     "use": "React-style UI across web, desktop and mobile."
+    },
+    {
+     "name": "yew",
+     "v": "alt",
+     "use": "Component-based web framework."
+    },
+    {
+     "name": "sycamore",
+     "v": "niche",
+     "use": "Reactive web UI without a virtual DOM."
+    },
+    {
+     "name": "wasmtime",
+     "v": "default",
+     "use": "Runtime for embedding WebAssembly modules and components.",
+     "note": "Releases monthly."
+    },
+    {
+     "name": "wasmer",
+     "v": "niche",
+     "use": "Alternative runtime."
+    },
+    {
+     "name": "wit-bindgen",
+     "v": "default",
+     "use": "Generates guest bindings from WIT interfaces."
+    },
+    {
+     "name": "worker",
+     "v": "alt",
+     "use": "Cloudflare Workers in Rust (`workers-rs`)."
+    },
+    {
+     "name": "spin-sdk",
+     "v": "alt",
+     "use": "Serverless components on Spin."
+    },
+    {
+     "name": "twiggy",
+     "v": "alt",
+     "use": "Shows what takes space in a `.wasm` file."
+    },
+    {
+     "name": "wasm-opt",
+     "v": "default",
+     "use": "Post-link size and speed optimiser from Binaryen."
+    },
+    {
+     "name": "wee_alloc",
+     "v": "avoid",
+     "use": "Small allocator.",
+     "note": "Unmaintained."
+    }
+   ]
+  },
+  {
+   "id": "graphics",
+   "title": "Graphics, 3D and games",
+   "short": "Graphics and 3D",
+   "group": "What you build",
+   "thesis": "Pick the highest layer that fits: Bevy for a game, wgpu for your own renderer. Then keep three clocks apart: the render frame, the fixed simulation step and the audio callback.",
+   "intro": [
+    "Move a ball by `speed * frame_time` and it behaves on your machine. On a 240 Hz monitor the collisions change, and on a laptop that drops to 20 frames per second the ball goes through the wall. The simulation was tied to the wrong clock.",
+    "Run the simulation at a fixed step, say 60 times a second, and let rendering happen as often as the screen allows. Audio has a third clock with a hard deadline of a few milliseconds. Most game bugs that feel random come from mixing these."
+   ],
+   "principles": [
+    [
+     "Start at the highest layer that fits.",
+     "Bevy gives you a renderer, assets, input and audio. Drop to wgpu when you need control Bevy does not offer."
+    ],
+    [
+     "Data layout is the design.",
+     "Small components and systems that sweep over them are both faster and easier to change than deep object graphs."
+    ],
+    [
+     "One math crate per project.",
+     "Use `glam` and convert at the edges. Two vector types in one code path means bugs at every seam."
+    ],
+    [
+     "Upgrade on purpose.",
+     "Bevy and wgpu break their APIs several times a year. Pin the version and read the migration guide."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Write Bevy systems as plain functions with typed parameters.",
+     "why": "From `Query` and `Res` types Bevy knows what each system reads and writes, and runs the ones that do not conflict in parallel. A system that takes `&mut World` blocks all others.",
+     "bad": "fn movement(world: &mut World) { /* everything else waits */ }",
+     "good": "fn movement(time: Res<Time>, mut q: Query<(&mut Transform, &Velocity)>) {\n    for (mut transform, velocity) in &mut q {\n        transform.translation += velocity.0 * time.delta_secs();\n    }\n}"
+    },
+    {
+     "rule": "Run physics and gameplay in `FixedUpdate`.",
+     "why": "A fixed step gives the same result at any frame rate and keeps physics stable. Avian and Rapier both expect it.",
+     "good": "App::new()\n    .add_plugins(DefaultPlugins)\n    .add_systems(FixedUpdate, (apply_forces, integrate).chain())\n    .add_systems(Update, (read_input, animate_sprites))\n    .run();"
+    },
+    {
+     "rule": "Keep components small and query only what you need.",
+     "why": "A `Player` struct with forty fields makes every system that touches the player conflict with every other one. `Health`, `Velocity` and `Inventory` as separate components can be processed independently, and pack tightly in memory."
+    },
+    {
+     "rule": "Give GPU-facing structs `#[repr(C)]` and the padding WGSL expects.",
+     "why": "Rust may reorder fields, and WGSL aligns a `vec3` to 16 bytes. A mismatch compiles fine and draws garbage. `bytemuck` checks the cast, and `encase` works out the padding for you.",
+     "good": "#[repr(C)]\n#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]\nstruct CameraUniform {\n    view_proj: [[f32; 4]; 4],\n    position: [f32; 3],\n    _pad: f32, // vec3 is padded to 16 bytes in WGSL\n}"
+    },
+    {
+     "rule": "Create pipelines, layouts and long-lived buffers once.",
+     "why": "Building a render pipeline compiles shaders and can take milliseconds. Doing it every frame is the most common cause of slow wgpu code. Update buffer contents, not the buffers."
+    },
+    {
+     "rule": "Handle a stale surface in the render loop.",
+     "why": "Resizing or minimising the window makes the surface outdated. That is a normal event: reconfigure and try the next frame. A panic there crashes the app when the user drags a corner."
+    },
+    {
+     "rule": "With winit, implement `ApplicationHandler` and create the window in `resumed()`.",
+     "why": "Mobile platforms only allow a window to exist after that event, and it is the supported place on desktop too. The old closure-based `run` is gone."
+    },
+    {
+     "rule": "Load assets in the background.",
+     "why": "Decoding a 4K texture inside the frame drops frames. Bevy's `AssetServer` returns a handle at once and loads on another thread."
+    },
+    {
+     "rule": "Never allocate, lock or do IO in the audio callback.",
+     "why": "It runs on a real-time thread with a deadline of a few milliseconds. Any stall is an audible click. Decode ahead of time and pass samples through a lock-free ring buffer."
+    },
+    {
+     "rule": "Test game logic headless.",
+     "why": "Most rules need no window. Build an `App` with `MinimalPlugins`, run a few updates and assert on the world. It runs in CI with no GPU.",
+     "good": "let mut app = App::new();\napp.add_plugins(MinimalPlugins).add_systems(Update, apply_damage);\nlet id = app.world_mut().spawn((Health(10), Poisoned)).id();\napp.update();\nassert_eq!(app.world().get::<Health>(id).unwrap().0, 9);"
+    }
+   ],
+   "anti": [
+    [
+     "Simulation on the frame delta",
+     "Behaviour changes with frame rate and physics explodes on a slow frame.",
+     "A fixed step."
+    ],
+    [
+     "`.chain()` on every system",
+     "You have turned a parallel schedule into a single thread.",
+     "Order only where data really flows."
+    ],
+    [
+     "Object-oriented entity hierarchies",
+     "`Rc<RefCell<GameObject>>` trees fight the borrow checker and the cache.",
+     "An ECS, or plain arrays indexed by ID."
+    ],
+    [
+     "Rebuilding GPU resources each frame",
+     "Frame time spikes and driver stalls.",
+     "Create once, update contents."
+    ],
+    [
+     "Mixing `glam` and `nalgebra` in hot code",
+     "Conversion noise and subtle convention mismatches.",
+     "One crate, converted at the boundary."
+    ]
+   ],
+   "decisions": [
+    [
+     "Bevy or wgpu directly?",
+     "Bevy for games and interactive tools. wgpu with winit when you are writing your own renderer, or the app is not shaped like entities and systems."
+    ],
+    [
+     "Other engines?",
+     "`macroquad` for small 2D games and jams. `fyrox` if you want a scene editor and a more traditional engine. `ggez` for simple 2D."
+    ],
+    [
+     "glam or nalgebra?",
+     "`glam` for games and rendering. `nalgebra` for general linear algebra: solvers, decompositions, robotics."
+    ],
+    [
+     "Avian or Rapier?",
+     "Avian inside Bevy, because it is built on Bevy's ECS. Rapier outside Bevy or when you need its bindings to other languages."
+    ],
+    [
+     "WGSL or Rust shaders?",
+     "WGSL. `rust-gpu` is active but still a specialist tool."
+    ],
+    [
+     "rodio, kira or cpal?",
+     "`rodio` to play sounds. `kira` for game audio with tweens and spatial mixing. `cpal` only when you write your own mixer."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "bevy",
+     "v": "default",
+     "use": "ECS game engine with rendering, assets, input and audio.",
+     "note": "Breaking release roughly every three to four months."
+    },
+    {
+     "name": "wgpu",
+     "v": "default",
+     "use": "Portable GPU API over Vulkan, Metal, DX12 and WebGPU.",
+     "note": "Major versions change the API. Pin it."
+    },
+    {
+     "name": "winit",
+     "v": "default",
+     "use": "Windows and input events."
+    },
+    {
+     "name": "glam",
+     "v": "default",
+     "use": "Fast vector, matrix and quaternion math."
+    },
+    {
+     "name": "nalgebra",
+     "v": "alt",
+     "use": "General linear algebra."
+    },
+    {
+     "name": "avian3d",
+     "v": "default",
+     "use": "Physics built on Bevy's ECS. `avian2d` for 2D."
+    },
+    {
+     "name": "rapier3d",
+     "v": "default",
+     "use": "Standalone physics engine. `bevy_rapier3d` is its Bevy plugin."
+    },
+    {
+     "name": "bytemuck",
+     "v": "default",
+     "use": "Safe casts from structs to bytes for GPU buffers."
+    },
+    {
+     "name": "encase",
+     "v": "alt",
+     "use": "Computes WGSL-compatible layouts for uniforms."
+    },
+    {
+     "name": "naga",
+     "v": "default",
+     "use": "Shader translation and validation, used inside wgpu."
+    },
+    {
+     "name": "egui",
+     "v": "default",
+     "use": "Immediate-mode UI for editors and debug overlays."
+    },
+    {
+     "name": "gltf",
+     "v": "default",
+     "use": "Loads glTF scenes and models."
+    },
+    {
+     "name": "image",
+     "v": "default",
+     "use": "Decodes and encodes image formats."
+    },
+    {
+     "name": "rodio",
+     "v": "default",
+     "use": "Audio playback and simple mixing."
+    },
+    {
+     "name": "kira",
+     "v": "alt",
+     "use": "Game audio: tweens, clocks, spatial sound."
+    },
+    {
+     "name": "cpal",
+     "v": "niche",
+     "use": "Low-level audio device access."
+    },
+    {
+     "name": "macroquad",
+     "v": "alt",
+     "use": "Simple cross-platform 2D game library."
+    },
+    {
+     "name": "fyrox",
+     "v": "alt",
+     "use": "Game engine with a scene editor."
+    },
+    {
+     "name": "spirv-builder",
+     "v": "niche",
+     "use": "Builds shaders written in Rust with rust-gpu."
+    }
+   ]
+  },
+  {
+   "id": "embedded",
+   "title": "Embedded and no_std",
+   "short": "Embedded",
+   "group": "What you build",
+   "thesis": "Embedded Rust is ownership applied to hardware. Each peripheral has one owner, every buffer has a fixed size, and state shared with an interrupt goes through a type that makes the race impossible.",
+   "intro": [
+    "On a microcontroller a pin is a resource like any other. The HAL hands you each peripheral exactly once at startup, as a value. Move the UART into the task that logs, and no other code can touch that UART. The compiler enforces what a C project enforces by convention.",
+    "The layers are settled. A generated register crate sits at the bottom, a chip HAL above it, and drivers are written against the `embedded-hal` traits so they run on any chip."
+   ],
+   "principles": [
+    [
+     "Drivers depend on traits, not chips.",
+     "A sensor driver written against `embedded-hal` runs unchanged on STM32, nRF, RP2040 and ESP32, and on a mock in tests."
+    ],
+    [
+     "No heap by default.",
+     "Size every buffer and queue at compile time. Running out then becomes a case you handle instead of fragmentation you debug."
+    ],
+    [
+     "Share through the scheduler's types.",
+     "Embassy channels and signals, RTIC resources or a `critical_section::Mutex`. Never `static mut`."
+    ],
+    [
+     "Make failure visible.",
+     "A panic that silently loops looks exactly like a hang in the field."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Write drivers generic over `embedded-hal` traits.",
+     "why": "The driver becomes portable and testable. Only the board crate should name a concrete chip type.",
+     "bad": "struct Tmp102 { i2c: stm32f4xx_hal::i2c::I2c<I2C1> }",
+     "good": "struct Tmp102<I2C> { i2c: I2C }\n\nimpl<I2C: embedded_hal::i2c::I2c> Tmp102<I2C> {\n    fn read_raw(&mut self) -> Result<i16, I2C::Error> {\n        let mut buf = [0u8; 2];\n        self.i2c.write_read(0x48, &[0x00], &mut buf)?;\n        Ok(i16::from_be_bytes(buf) >> 4)\n    }\n}"
+    },
+    {
+     "rule": "Use `heapless` collections and decide what happens when they fill.",
+     "why": "The capacity is in the type and `push` returns an error when full. That forces the question you must answer anyway: drop the oldest, drop the newest, or stop.",
+     "good": "let mut samples: heapless::Vec<u16, 64> = heapless::Vec::new();\nif samples.push(reading).is_err() {\n    flush(&mut samples); // full: a decision, not a crash\n}"
+    },
+    {
+     "rule": "Pass data between interrupts and tasks with a channel, signal or mutex type.",
+     "why": "`static mut` has no protection, so an interrupt can fire in the middle of an update. The 2024 edition rejects references to it. `embassy-sync` types encode the critical section.",
+     "bad": "static mut LAST_PRESS: u32 = 0; // written in the ISR, read in main",
+     "good": "static PRESSED: Signal<CriticalSectionRawMutex, Instant> = Signal::new();\n\n// interrupt or task A\nPRESSED.signal(Instant::now());\n// task B\nlet at = PRESSED.wait().await;"
+    },
+    {
+     "rule": "Take the peripherals once and move each piece into the task that uses it.",
+     "why": "`init()` gives you the only copy. `steal()` creates a second owner behind the compiler's back, and then two tasks drive the same pin."
+    },
+    {
+     "rule": "Never busy-wait inside an async task.",
+     "why": "Embassy runs all tasks on one executor. A spin loop stalls every other task. `Timer::after` yields, and lets the chip sleep.",
+     "bad": "loop { led.toggle(); cortex_m::asm::delay(8_000_000); }",
+     "good": "loop {\n    led.toggle();\n    Timer::after_millis(500).await;\n}"
+    },
+    {
+     "rule": "Log with `defmt` over RTT.",
+     "why": "`defmt` sends an index and raw arguments, and the host does the formatting. Log calls cost bytes instead of kilobytes, and the strings never enter flash."
+    },
+    {
+     "rule": "Link exactly one panic handler and choose its behaviour per profile.",
+     "why": "Use `panic-probe` with `print-defmt` during development so you see the message. In production, reset through the watchdog or halt deliberately."
+    },
+    {
+     "rule": "Go through the PAC for register access.",
+     "why": "The generated API knows each field's width and position from the vendor's SVD file, so a wrong bit is a compile error. A `write_volatile` to a hex address has no such check."
+    },
+    {
+     "rule": "Flash and debug with `probe-rs`.",
+     "why": "Set it as the runner in `.cargo/config.toml` and `cargo run` flashes the chip and streams logs. `probe-run` and `cargo-embed` are being retired in its favour.",
+     "lang": "ini",
+     "good": "[target.thumbv7em-none-eabihf]\nrunner = \"probe-rs run --chip STM32F411CEUx\""
+    }
+   ],
+   "anti": [
+    [
+     "`static mut` for shared state",
+     "A data race between an interrupt and main that no test will catch.",
+     "`Signal`, `Channel`, or `Mutex<RefCell<T>>` with `critical-section`."
+    ],
+    [
+     "`alloc::vec::Vec` in a long-running loop",
+     "Fragmentation eventually fails an allocation after days of uptime.",
+     "`heapless`, or a pool sized for the worst case."
+    ],
+    [
+     "A silent `loop {}` panic handler in the field",
+     "A fault looks like a hang and leaves no evidence.",
+     "Log, then reset."
+    ],
+    [
+     "Blocking delays in async tasks",
+     "Every other task and timeout stalls.",
+     "`Timer::after(...).await`."
+    ],
+    [
+     "Float math without checking for an FPU",
+     "Software floats are slow and large on Cortex-M0.",
+     "Fixed-point, or `libm` and `micromath` where needed."
+    ]
+   ],
+   "decisions": [
+    [
+     "Embassy or RTIC?",
+     "Embassy for most projects: async drivers, timers, networking and USB come with it. RTIC when you need hard real-time guarantees with priorities checked at compile time."
+    ],
+    [
+     "`heapless` or an allocator?",
+     "`heapless`. Add `embedded-alloc` only when sizes truly vary at run time and you have sized the heap."
+    ],
+    [
+     "Which HAL for my chip?",
+     "`embassy-stm32`, `embassy-nrf` and `embassy-rp` for those families. `esp-hal` for Espressif: its 1.x line has a stable core, and anything marked unstable needs an exact version pin."
+    ],
+    [
+     "Can I write Linux kernel code in Rust?",
+     "Yes, for drivers, within the kernel's own abstractions and toolchain rules. It is a separate world from crates.io: no std, no cargo dependencies."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "embedded-hal",
+     "v": "default",
+     "use": "The 1.0 trait layer for GPIO, SPI, I2C and delays.",
+     "note": "`embedded-hal-async` holds the async versions."
+    },
+    {
+     "name": "embedded-io",
+     "v": "default",
+     "use": "Byte stream traits that replaced the old serial traits."
+    },
+    {
+     "name": "embassy-executor",
+     "v": "default",
+     "use": "Async executor for microcontrollers."
+    },
+    {
+     "name": "embassy-time",
+     "v": "default",
+     "use": "Timers and delays."
+    },
+    {
+     "name": "embassy-sync",
+     "v": "default",
+     "use": "Channels, signals and mutexes that work with interrupts."
+    },
+    {
+     "name": "embassy-net",
+     "v": "default",
+     "use": "TCP/IP stack. `embassy-usb` covers USB devices."
+    },
+    {
+     "name": "rtic",
+     "v": "alt",
+     "use": "Real-time tasks with priorities checked at compile time."
+    },
+    {
+     "name": "esp-hal",
+     "v": "default",
+     "use": "HAL for Espressif chips."
+    },
+    {
+     "name": "probe-rs",
+     "v": "default",
+     "use": "Flashing, logging and debugging over a debug probe."
+    },
+    {
+     "name": "defmt",
+     "v": "default",
+     "use": "Deferred-formatting logging. `defmt-rtt` is the transport."
+    },
+    {
+     "name": "panic-probe",
+     "v": "default",
+     "use": "Panic handler that reports through the probe."
+    },
+    {
+     "name": "heapless",
+     "v": "default",
+     "use": "Fixed-capacity collections and queues."
+    },
+    {
+     "name": "static_cell",
+     "v": "default",
+     "use": "Statics initialised at run time, without `static mut`."
+    },
+    {
+     "name": "critical-section",
+     "v": "default",
+     "use": "A portable way to disable interrupts briefly."
+    },
+    {
+     "name": "portable-atomic",
+     "v": "default",
+     "use": "Atomics for chips without compare-and-swap."
+    },
+    {
+     "name": "embedded-alloc",
+     "v": "alt",
+     "use": "A heap for `no_std` when you need one."
+    },
+    {
+     "name": "embedded-graphics",
+     "v": "default",
+     "use": "2D drawing for small displays."
+    },
+    {
+     "name": "svd2rust",
+     "v": "default",
+     "use": "Generates register access crates from vendor SVD files."
+    },
+    {
+     "name": "probe-run",
+     "v": "avoid",
+     "use": "Older runner.",
+     "note": "Replaced by `probe-rs run`. Same for `cargo-embed`."
+    }
+   ]
+  },
+  {
+   "id": "ml",
+   "title": "Numeric, scientific and ML code",
+   "short": "Numeric and ML",
+   "group": "What you build",
+   "thesis": "Use the narrowest tool for each stage: an array crate for the math, Polars for tables, ONNX Runtime to serve models. Train in Python unless you have a reason not to.",
+   "intro": [
+    "The strongest use of Rust in machine learning today is serving. A model trained in PyTorch and exported to ONNX runs behind an axum handler with no Python in the process, steady latency and a 30 MB image. Training in Rust works, and the ecosystem for it is younger and changes quickly.",
+    "For numeric code in general, the habits are the same as anywhere in Rust, with one addition: pass views, not copies. An array of ten million floats is not something you clone to call a function."
+   ],
+   "principles": [
+    [
+     "Match the array type to the data.",
+     "Fixed small vectors and matrices for geometry, N-dimensional arrays for tensors, DataFrames for tables."
+    ],
+    [
+     "Load once, run many times.",
+     "Loading and optimising a model takes seconds. Inference takes milliseconds. Never do the first per request."
+    ],
+    [
+     "Reproducibility is something you write.",
+     "Seed a named generator. Default generators may change algorithm between releases."
+    ],
+    [
+     "Pre-1.0 means pinned.",
+     "`burn`, `candle`, `ort` 2.x and `rig` all change their APIs. Pin exact versions and keep each behind one module of your own."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Take array views or slices in numeric functions.",
+     "why": "A view lets the caller pass a column, a window or the whole array with no copy. An owned parameter forces a clone on anyone who wants to keep their data.",
+     "bad": "fn mean(xs: Array1<f64>) -> f64 { xs.sum() / xs.len() as f64 }",
+     "good": "fn mean(xs: ArrayView1<f64>) -> f64 { xs.sum() / xs.len() as f64 }\n\nlet m = mean(matrix.column(2)); // no copy"
+    },
+    {
+     "rule": "Use fixed-size types for small geometry.",
+     "why": "`Vector3` and `Matrix4` live on the stack and their dimensions are checked at compile time. A dynamic matrix for a 3x3 transform allocates on the heap and checks sizes at run time."
+    },
+    {
+     "rule": "Operate on whole columns, not rows in a loop.",
+     "why": "A column operation runs over one contiguous buffer and vectorises. A row loop with indexed access goes through dynamic typing on every cell and is often 100x slower."
+    },
+    {
+     "rule": "Build the inference session once at startup and share it.",
+     "why": "Creating an `ort` session parses and optimises the graph. Keep sessions in application state, behind a small pool if the run call needs exclusive access."
+    },
+    {
+     "rule": "Run inference and heavy math off the async workers.",
+     "why": "A 40 ms forward pass on an async worker stalls every other request on that thread. Use `spawn_blocking` or a dedicated thread pool sized for your cores or GPU.",
+     "good": "let session = state.session.clone();\nlet output = tokio::task::spawn_blocking(move || session.run(input)).await??;"
+    },
+    {
+     "rule": "Seed a named generator when results must repeat.",
+     "why": "`rand::rng()` is right for ordinary randomness. For a test or simulation that asserts exact values, use `ChaCha8Rng::seed_from_u64(n)`: a fixed, published algorithm that gives the same stream on every platform and version."
+    },
+    {
+     "rule": "Release the Python GIL around Rust computation in PyO3.",
+     "why": "While you hold it, every other Python thread waits. `py.detach(...)` (named `allow_threads` before PyO3 0.26) lets them run while Rust works.",
+     "good": "#[pyfunction]\nfn pairwise(py: Python<'_>, points: Vec<[f64; 3]>) -> Vec<f64> {\n    py.detach(|| compute_distances(&points))\n}"
+    },
+    {
+     "rule": "Benchmark linear algebra on your own shapes.",
+     "why": "Published numbers conflict because the winner depends on matrix size, sparsity and hardware. `nalgebra` wins on small fixed sizes, and `faer` on large dense decompositions."
+    }
+   ],
+   "anti": [
+    [
+     "Cloning arrays to pass them",
+     "Gigabytes copied for nothing.",
+     "`.view()` and slices."
+    ],
+    [
+     "A session or model built per request",
+     "Seconds of latency on every call.",
+     "Load at startup."
+    ],
+    [
+     "`Vec<Vec<f64>>` as a matrix",
+     "Scattered allocations and no vectorisation.",
+     "`ndarray::Array2` or one flat `Vec`."
+    ],
+    [
+     "Exact-value tests on an unseeded generator",
+     "Tests that fail at random, or after an upgrade.",
+     "A seeded `ChaCha8Rng`."
+    ],
+    [
+     "`ort = \"2\"` in Cargo.toml",
+     "2.0 has only release candidates, and Cargo skips pre-releases for a plain range.",
+     "Pin the exact candidate, such as `=2.0.0-rc.15`."
+    ]
+   ],
+   "decisions": [
+    [
+     "`ndarray` or `nalgebra`?",
+     "`ndarray` for N-dimensional data in the NumPy style. `nalgebra` for linear algebra and geometry with sizes known at compile time."
+    ],
+    [
+     "`burn` or `candle`?",
+     "`candle` to run existing Hugging Face models. `burn` to train in Rust with portable GPU backends. For most teams: train in Python, export to ONNX, serve with `ort`."
+    ],
+    [
+     "Pure-Rust inference?",
+     "`tract` runs ONNX models with no C++ dependency, which helps on embedded targets and in WebAssembly."
+    ],
+    [
+     "How do I call LLM APIs?",
+     "A plain `reqwest` client is often enough for one provider. `async-openai` for a typed OpenAI client. `rig` when you want one interface across many providers, with tools and retrieval."
+    ],
+    [
+     "How do I ship Rust to Python users?",
+     "`pyo3` with `maturin`, plus the `numpy` crate to share arrays without copying."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "ndarray",
+     "v": "default",
+     "use": "N-dimensional arrays with views and slicing."
+    },
+    {
+     "name": "nalgebra",
+     "v": "default",
+     "use": "Linear algebra with fixed and dynamic sizes."
+    },
+    {
+     "name": "faer",
+     "v": "alt",
+     "use": "Fast dense and sparse decompositions on large matrices."
+    },
+    {
+     "name": "polars",
+     "v": "default",
+     "use": "DataFrames with lazy, parallel queries."
+    },
+    {
+     "name": "ort",
+     "v": "default",
+     "use": "ONNX Runtime bindings for serving models.",
+     "note": "2.0 is release candidates only. Pin exactly."
+    },
+    {
+     "name": "tract",
+     "v": "alt",
+     "use": "ONNX inference in pure Rust."
+    },
+    {
+     "name": "candle",
+     "v": "alt",
+     "use": "Minimal tensor library from Hugging Face, aimed at inference."
+    },
+    {
+     "name": "burn",
+     "v": "alt",
+     "use": "Deep learning framework with training and swappable backends.",
+     "note": "Its LibTorch backend was deprecated in 0.22."
+    },
+    {
+     "name": "tch",
+     "v": "niche",
+     "use": "Bindings to LibTorch, for existing TorchScript models."
+    },
+    {
+     "name": "linfa",
+     "v": "niche",
+     "use": "Classical ML: clustering, regression, SVMs."
+    },
+    {
+     "name": "tokenizers",
+     "v": "default",
+     "use": "The Hugging Face tokenizer library."
+    },
+    {
+     "name": "safetensors",
+     "v": "default",
+     "use": "Safe, fast format for model weights."
+    },
+    {
+     "name": "rand",
+     "v": "default",
+     "use": "Random numbers and distributions.",
+     "note": "0.10 renamed core traits. Check which version examples assume."
+    },
+    {
+     "name": "statrs",
+     "v": "alt",
+     "use": "Statistical distributions and functions."
+    },
+    {
+     "name": "rig-core",
+     "v": "alt",
+     "use": "One interface over many LLM providers, with agents and retrieval."
+    },
+    {
+     "name": "async-openai",
+     "v": "niche",
+     "use": "Typed client for the OpenAI API."
+    },
+    {
+     "name": "cubecl",
+     "v": "niche",
+     "use": "GPU compute kernels written in Rust."
+    }
+   ]
+  },
+  {
+   "id": "testing",
+   "title": "Testing and code quality",
+   "short": "Testing",
+   "group": "Shipping",
+   "thesis": "Match the test to the way the code fails: examples for logic, properties for invariants, fuzzing for parsers, real dependencies for SQL. Then let CI enforce all of it.",
+   "intro": [
+    "Write a serialiser and its parser, then three example tests. They pass. Now write one property: for any value, `parse(serialise(x)) == x`. A property testing tool will try a few hundred random values and hand you the smallest one that breaks, often an empty string or a NaN you never thought of.",
+    "Each kind of test catches a different kind of bug. The skill is knowing which bug you are worried about."
+   ],
+   "principles": [
+    [
+     "Test behaviour through the public API.",
+     "Tests tied to private details break on every refactor and catch nothing new."
+    ],
+    [
+     "Use the real thing when its behaviour is the point.",
+     "A mocked database does not reject your invalid SQL."
+    ],
+    [
+     "Coverage tells you what ran, not what was checked.",
+     "A line can be covered by a test with no assertion. Mutation testing finds those."
+    ],
+    [
+     "CI is the standard.",
+     "A rule that is not enforced by a machine is a suggestion."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Put unit tests in a `#[cfg(test)]` module next to the code and integration tests in `tests/`.",
+     "why": "Unit tests can reach private functions. Each file in `tests/` is compiled as a separate crate that sees only your public API, which is exactly what an integration test should see. Shared helpers go in `tests/common/mod.rs`.",
+     "good": "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn rejects_empty_name() {\n        assert_eq!(Name::parse(\"\"), Err(NameError::Empty));\n    }\n}"
+    },
+    {
+     "rule": "Keep `main.rs` thin and put the logic in `lib.rs`.",
+     "why": "Integration tests can only import a library. A crate that is only a binary cannot be tested from `tests/` at all."
+    },
+    {
+     "rule": "Run tests with `cargo nextest`, and doctests with `cargo test --doc`.",
+     "why": "nextest runs each test in its own process, in parallel, with clearer output and retries for flaky tests. It does not run doctests, so CI needs both commands."
+    },
+    {
+     "rule": "Use `rstest` for tables of cases.",
+     "why": "Each case becomes its own named test, so a failure tells you which row broke.",
+     "good": "#[rstest]\n#[case(\"1h\", 3600)]\n#[case(\"90s\", 90)]\n#[case(\"2m\", 120)]\nfn parses_durations(#[case] input: &str, #[case] seconds: u64) {\n    assert_eq!(parse_duration(input).unwrap().as_secs(), seconds);\n}"
+    },
+    {
+     "rule": "Use `proptest` for invariants, and commit its regression files.",
+     "why": "Round trips, idempotence, ordering and \"never panics\" are properties. The tool shrinks a failure to a minimal input and records it, so the bug stays covered after the fix.",
+     "good": "proptest! {\n    #[test]\n    fn roundtrip(msg in any::<Message>()) {\n        prop_assert_eq!(decode(&encode(&msg))?, msg);\n    }\n}"
+    },
+    {
+     "rule": "Use `insta` snapshots for large output, and review every change.",
+     "why": "A snapshot shows the whole output in code review. Run `cargo insta review` to accept changes one at a time. In CI, insta refuses to write new snapshots, so a missing one fails the build."
+    },
+    {
+     "rule": "Mock at a trait you own. Use a real instance for databases and queues.",
+     "why": "`mockall` is right for a clock or a payment client behind your own trait. For SQL, `testcontainers` starts a real Postgres per test run and catches what a mock never will. For outbound HTTP, `wiremock` checks the real requests."
+    },
+    {
+     "rule": "Fuzz every parser that takes untrusted bytes.",
+     "why": "A fuzzer finds the panic on input nobody would write by hand. `cargo fuzz` needs nightly and a Unix-like system. Commit the corpus so CI replays it.",
+     "good": "#![no_main]\nlibfuzzer_sys::fuzz_target!(|data: &[u8]| {\n    let _ = my_crate::parse(data); // must never panic\n});"
+    },
+    {
+     "rule": "Never `sleep` in a test to wait for another thread.",
+     "why": "Sleeps make tests slow and still flaky. Wait on a channel, a `Barrier` or a join handle. For lock-free code, `loom` runs every possible interleaving."
+    },
+    {
+     "rule": "Enforce formatting and lints in CI.",
+     "why": "Without a gate, style is argued in every review. With one, it is never discussed again.",
+     "lang": "bash",
+     "good": "cargo fmt --all --check\ncargo clippy --workspace --all-targets --all-features -- -D warnings\ncargo nextest run --workspace --all-features\ncargo test --doc --workspace\ncargo deny check"
+    },
+    {
+     "rule": "Turn on a deliberate set of clippy lints, not everything.",
+     "why": "`pedantic` at warn finds real problems. The `restriction` group contradicts itself by design, so pick single lints from it, such as `unwrap_used` and `dbg_macro`."
+    }
+   ],
+   "anti": [
+    [
+     "Testing private internals",
+     "Every refactor breaks tests that protect nothing.",
+     "Test the behaviour callers see."
+    ],
+    [
+     "Accepting snapshot changes without reading",
+     "The test now asserts the bug.",
+     "`cargo insta review`, one diff at a time."
+    ],
+    [
+     "A coverage percentage as the goal",
+     "People write tests that run code and assert nothing.",
+     "Read coverage next to `cargo-mutants` results."
+    ],
+    [
+     "Mocking the database",
+     "The tests pass and the query is wrong.",
+     "`testcontainers`, or `sqlx::test`."
+    ],
+    [
+     "`#[ignore]` left to rot",
+     "Ignored tests are deleted tests that still cost reading time.",
+     "Fix, delete, or run them in a scheduled job."
+    ],
+    [
+     "Tests that depend on order or shared state",
+     "They pass alone and fail together, or the reverse.",
+     "Give each test its own data. nextest's process isolation helps."
+    ]
+   ],
+   "decisions": [
+    [
+     "`proptest` or `quickcheck`?",
+     "`proptest`: per-value strategies and better shrinking. `quickcheck` is maintained again but less flexible."
+    ],
+    [
+     "`mockall` or hand-written fakes?",
+     "A hand-written fake for simple traits: it is plain code and reads easily. `mockall` when you need to assert on calls."
+    ],
+    [
+     "How do I check unsafe code?",
+     "Run the tests under Miri. For hard guarantees on small functions, Kani proves properties by bounded model checking."
+    ],
+    [
+     "Which coverage tool?",
+     "`cargo-llvm-cov`. It uses the compiler's own instrumentation and works with nextest."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "cargo-nextest",
+     "v": "default",
+     "use": "Faster test runner with process isolation and retries."
+    },
+    {
+     "name": "rstest",
+     "v": "default",
+     "use": "Parameterised tests and fixtures."
+    },
+    {
+     "name": "proptest",
+     "v": "default",
+     "use": "Property-based testing with shrinking."
+    },
+    {
+     "name": "quickcheck",
+     "v": "niche",
+     "use": "Simpler property testing."
+    },
+    {
+     "name": "insta",
+     "v": "default",
+     "use": "Snapshot testing, with `cargo-insta` to review."
+    },
+    {
+     "name": "mockall",
+     "v": "default",
+     "use": "Generated mocks for traits."
+    },
+    {
+     "name": "wiremock",
+     "v": "default",
+     "use": "Mock HTTP server for testing clients.",
+     "note": "No release since August 2025."
+    },
+    {
+     "name": "testcontainers",
+     "v": "default",
+     "use": "Real databases and brokers in Docker for tests."
+    },
+    {
+     "name": "cargo-llvm-cov",
+     "v": "default",
+     "use": "Code coverage."
+    },
+    {
+     "name": "cargo-mutants",
+     "v": "default",
+     "use": "Mutation testing: finds code no test would notice changing."
+    },
+    {
+     "name": "cargo-fuzz",
+     "v": "default",
+     "use": "Coverage-guided fuzzing with libFuzzer."
+    },
+    {
+     "name": "arbitrary",
+     "v": "default",
+     "use": "Turns fuzzer bytes into structured values."
+    },
+    {
+     "name": "loom",
+     "v": "default",
+     "use": "Explores thread interleavings for concurrent code."
+    },
+    {
+     "name": "kani-verifier",
+     "v": "alt",
+     "use": "Model checker that proves properties of Rust code."
+    },
+    {
+     "name": "clippy",
+     "v": "default",
+     "use": "The linter. A rustup component."
+    },
+    {
+     "name": "rustfmt",
+     "v": "default",
+     "use": "The formatter. A rustup component."
+    }
+   ]
+  },
+  {
+   "id": "cargo",
+   "title": "Cargo, workspaces and dependencies",
+   "short": "Cargo",
+   "group": "Shipping",
+   "thesis": "Treat a workspace as one product: one lockfile, versions and lints declared once at the root, and crates split only where there is a real boundary.",
+   "intro": [
+    "A workspace with six crates and six copies of `tokio = \"1.x\"` will drift. One crate bumps, another does not, and now you compile two versions of a dependency and debug type errors between them. Declare the version once at the root and let members inherit it.",
+    "The same applies to lints, the edition and the minimum Rust version. One place to change, and no way to forget a crate."
+   ],
+   "principles": [
+    [
+     "Declare shared things once.",
+     "Dependencies, lints, edition and metadata belong in the workspace root."
+    ],
+    [
+     "Features only add.",
+     "Cargo merges features across the whole build, so a feature that removes or swaps behaviour will break someone."
+    ],
+    [
+     "Every dependency is code you ship.",
+     "You inherit its bugs, its build time and its maintainers. Choose with the same care as code you write."
+    ],
+    [
+     "Measure the build before tuning it.",
+     "`cargo build --timings` shows which crates are slow. Fix those."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Put dependency versions in `[workspace.dependencies]` and inherit them.",
+     "why": "One line to bump, and no duplicate versions in the tree.",
+     "lang": "ini",
+     "good": "# Cargo.toml (root)\n[workspace]\nmembers = [\"crates/*\"]\nresolver = \"3\"\n\n[workspace.package]\nedition = \"2024\"\nrust-version = \"1.88\"\n\n[workspace.dependencies]\ntokio = { version = \"1\", default-features = false }\nserde = { version = \"1\", features = [\"derive\"] }\n\n# crates/api/Cargo.toml\n[dependencies]\ntokio = { workspace = true, features = [\"rt-multi-thread\", \"macros\", \"net\"] }\nserde.workspace = true"
+    },
+    {
+     "rule": "Set lints in `[workspace.lints]` and opt every member in.",
+     "why": "Workspace lints do nothing for a crate that lacks `[lints] workspace = true`. Forget the line and the crate looks covered while it is not.",
+     "lang": "ini",
+     "good": "# root\n[workspace.lints.clippy]\npedantic = { level = \"warn\", priority = -1 }\nunwrap_used = \"warn\"\n\n# every member\n[lints]\nworkspace = true"
+    },
+    {
+     "rule": "Lay crates out flat under `crates/`.",
+     "why": "A flat list is easy to scan and matches how Cargo sees the workspace. Nested crates hide dependencies in the folder tree."
+    },
+    {
+     "rule": "Split a crate only at a real boundary.",
+     "why": "Good reasons: a different set of dependencies, a different consumer, a proc macro, or a measured compile-time bottleneck. Each crate adds a manifest and friction. Twenty tiny crates with no boundary are slower to work in than one."
+    },
+    {
+     "rule": "Default to `pub(crate)` and re-export the public API from the crate root.",
+     "why": "A small, chosen surface is one you can change. Clippy's `unreachable_pub` lint keeps it honest."
+    },
+    {
+     "rule": "Make every feature additive, and test them with `cargo hack`.",
+     "why": "If two crates in a build enable different features of yours, Cargo turns on both. Features that exclude each other then fail to compile for someone else. `cargo hack check --each-feature` catches broken combinations."
+    },
+    {
+     "rule": "Commit `Cargo.lock`, and build with `--locked` in CI and Docker.",
+     "why": "The lockfile makes builds reproducible. `--locked` fails if it is out of date, where the default would quietly update it."
+    },
+    {
+     "rule": "Declare `rust-version` and test it in CI.",
+     "why": "A minimum supported Rust version you never build with is a guess. Libraries should stay a few releases behind stable. Applications can simply track stable."
+    },
+    {
+     "rule": "Gate dependencies in CI with `cargo deny`.",
+     "why": "One config checks known vulnerabilities, licences, banned crates, duplicate versions and where crates come from. Add `cargo machete` to catch dependencies you no longer use.",
+     "lang": "ini",
+     "good": "# deny.toml\n[advisories]\nyanked = \"deny\"\n\n[licenses]\nallow = [\"MIT\", \"Apache-2.0\", \"BSD-3-Clause\", \"ISC\", \"Unicode-3.0\"]\n\n[bans]\nmultiple-versions = \"warn\"\n\n[sources]\nunknown-registry = \"deny\"\nunknown-git = \"deny\""
+    },
+    {
+     "rule": "Check a crate before you add it.",
+     "why": "Look at the last release date, open issues, who publishes it and what it pulls in (`cargo tree`). Three lines of your own code beat a dependency that brings forty crates."
+    },
+    {
+     "rule": "In Docker, cache dependencies with `cargo-chef`.",
+     "why": "Without it, any source change rebuilds every dependency. With it, the dependency layer is reused until `Cargo.lock` changes.",
+     "lang": "bash",
+     "good": "FROM rust:1 AS chef\nRUN cargo install cargo-chef --locked\nWORKDIR /app\n\nFROM chef AS planner\nCOPY . .\nRUN cargo chef prepare --recipe-path recipe.json\n\nFROM chef AS builder\nCOPY --from=planner /app/recipe.json .\nRUN cargo chef cook --release --recipe-path recipe.json\nCOPY . .\nRUN cargo build --release --locked"
+    },
+    {
+     "rule": "Automate releases.",
+     "why": "`release-plz` opens a pull request with version bumps and a changelog, then publishes on merge. `cargo-dist` builds and uploads binaries. Versions edited by hand get out of step with tags."
+    }
+   ],
+   "anti": [
+    [
+     "The same dependency version typed in every crate",
+     "Versions drift and you compile duplicates.",
+     "`[workspace.dependencies]`."
+    ],
+    [
+     "Everything `pub`",
+     "Every internal detail becomes a promise.",
+     "`pub(crate)` by default."
+    ],
+    [
+     "Micro-crates",
+     "Slow navigation, version juggling and no faster builds.",
+     "Modules, until a real boundary appears."
+    ],
+    [
+     "Default features on everywhere",
+     "You compile and ship code you never call.",
+     "`default-features = false` at the workspace level, features per member."
+    ],
+    [
+     "Wildcard or git dependencies in a release",
+     "Builds stop being reproducible.",
+     "Pinned crates.io versions and a lockfile."
+    ],
+    [
+     "Nightly-only flags in shared config",
+     "The build breaks for everyone on stable.",
+     "Keep experiments in your personal config."
+    ]
+   ],
+   "decisions": [
+    [
+     "One crate or a workspace?",
+     "One crate until you have a second thing to build: a CLI beside a server, a proc macro, a shared library."
+    ],
+    [
+     "How do I make builds faster?",
+     "Measure with `--timings` first. Then: fewer features, fewer proc macros, `sccache` in CI, and `debug = \"line-tables-only\"` in dev. On Linux, a faster linker (`lld` is now the default on x86_64, `mold` and `wild` are faster still)."
+    ],
+    [
+     "`cargo deny` or `cargo audit`?",
+     "`cargo deny`. It runs the same advisory check and adds licences, bans and sources."
+    ],
+    [
+     "How do I cross-compile?",
+     "`cargo-zigbuild` for Linux targets, including a chosen glibc version, with no container. `cross` when you need the target's real system libraries."
+    ],
+    [
+     "Do I need `cargo vet`?",
+     "If your organisation must show that each dependency was reviewed. Otherwise `cargo deny` plus care in what you add is enough."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "cargo-deny",
+     "v": "default",
+     "use": "Checks advisories, licences, bans and sources."
+    },
+    {
+     "name": "cargo-audit",
+     "v": "alt",
+     "use": "Checks the lockfile against the RustSec advisory database."
+    },
+    {
+     "name": "cargo-vet",
+     "v": "niche",
+     "use": "Records and shares audits of dependencies."
+    },
+    {
+     "name": "cargo-machete",
+     "v": "default",
+     "use": "Finds unused dependencies quickly."
+    },
+    {
+     "name": "cargo-udeps",
+     "v": "alt",
+     "use": "Finds unused dependencies precisely.",
+     "note": "Needs nightly."
+    },
+    {
+     "name": "cargo-hack",
+     "v": "default",
+     "use": "Checks each feature and feature combination."
+    },
+    {
+     "name": "cargo-chef",
+     "v": "default",
+     "use": "Caches dependency builds in Docker layers."
+    },
+    {
+     "name": "sccache",
+     "v": "alt",
+     "use": "Shared compiler cache for CI and teams."
+    },
+    {
+     "name": "mold",
+     "v": "alt",
+     "use": "Very fast linker for Linux. `wild` is a newer one written in Rust."
+    },
+    {
+     "name": "release-plz",
+     "v": "default",
+     "use": "Release pull requests, changelogs and publishing from CI."
+    },
+    {
+     "name": "cargo-release",
+     "v": "alt",
+     "use": "Releases driven from your machine."
+    },
+    {
+     "name": "cargo-zigbuild",
+     "v": "alt",
+     "use": "Cross-compilation using Zig as the linker."
+    },
+    {
+     "name": "cross",
+     "v": "niche",
+     "use": "Cross-compilation in containers.",
+     "note": "Install from the repository. The crates.io release is from 2023."
+    },
+    {
+     "name": "cargo-binstall",
+     "v": "default",
+     "use": "Installs prebuilt binaries of cargo tools."
+    },
+    {
+     "name": "bacon",
+     "v": "default",
+     "use": "Runs check, clippy or tests on every save."
+    }
+   ]
+  },
+  {
+   "id": "production",
+   "title": "Observability and production",
+   "short": "Production",
+   "group": "Shipping",
+   "thesis": "Four things get decided once, in `main`: where telemetry goes, how the process shuts down, how secrets are held, and what runs in the container.",
+   "intro": [
+    "At three in the morning the question is always the same: what was this request doing? A log line that reads `error: timeout` cannot answer it. A span that carries `request_id`, `user_id` and `route`, with the timeout recorded inside it, can.",
+    "`tracing` gives you that, on one condition: libraries only emit events, and the binary alone decides where they go."
+   ],
+   "principles": [
+    [
+     "Libraries emit, binaries configure.",
+     "A library that installs a logger breaks the application's own setup."
+    ],
+    [
+     "Structured fields, not formatted strings.",
+     "`user_id = %id` can be searched and counted. A sentence with the ID inside it cannot."
+    ],
+    [
+     "Telemetry has a budget.",
+     "Every distinct label value is a new time series. A user ID in a metric label will take down your metrics store."
+    ],
+    [
+     "Fail loudly at startup, never silently later.",
+     "Check config, connections and migrations before you accept traffic."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Install one subscriber in `main`: JSON in production, filtered by `RUST_LOG`.",
+     "why": "One place owns format and level. JSON lines are what log pipelines parse. Flush any exporter only after the server has drained.",
+     "good": "tracing_subscriber::fmt()\n    .json()\n    .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| \"info\".into()))\n    .init();"
+    },
+    {
+     "rule": "Instrument functions and record fields. Skip secrets and large arguments.",
+     "why": "`#[instrument]` opens a span per call and records the arguments, so every event inside carries the context. It records everything by default, including passwords.",
+     "bad": "info!(\"user {} placed order {} for {}\", user.id, order.id, order.total);",
+     "good": "#[tracing::instrument(skip_all, fields(user_id = %user.id, order_id = %order.id))]\nasync fn place_order(user: &User, order: Order, card: &Card) -> Result<Receipt> {\n    let receipt = charge(card, order.total).await?;\n    tracing::info!(total = %order.total, \"order placed\");\n    Ok(receipt)\n}"
+    },
+    {
+     "rule": "Keep metric labels to a small fixed set.",
+     "why": "Use the route template (`/users/{id}`), the method and the status class. Per-user detail belongs in traces and logs.",
+     "bad": "counter!(\"requests_total\", \"path\" => req.uri().path().to_owned()).increment(1);",
+     "good": "counter!(\"http_requests_total\", \"route\" => \"/users/{id}\", \"status\" => \"2xx\").increment(1);"
+    },
+    {
+     "rule": "Handle SIGTERM, stop taking work, drain with a deadline.",
+     "why": "Orchestrators send SIGTERM, wait a grace period, then kill. Cancel a root token, let tasks finish, and give up before the kill arrives so you can still flush logs.",
+     "good": "async fn shutdown_signal() {\n    let ctrl_c = tokio::signal::ctrl_c();\n    #[cfg(unix)]\n    {\n        use tokio::signal::unix::{signal, SignalKind};\n        let mut term = signal(SignalKind::terminate()).expect(\"install SIGTERM handler\");\n        tokio::select! { _ = ctrl_c => {}, _ = term.recv() => {} }\n    }\n    #[cfg(not(unix))]\n    let _ = ctrl_c.await;\n}"
+    },
+    {
+     "rule": "Hold secrets in `SecretString`.",
+     "why": "Its `Debug` prints `[REDACTED]`, it is wiped on drop, and reading it takes an explicit `expose_secret()` that is easy to find in review.",
+     "good": "#[derive(Debug, Deserialize)]\nstruct Config {\n    database_url: SecretString,\n    listen_addr: SocketAddr,\n}\n\nlet pool = PgPool::connect(config.database_url.expose_secret()).await?;"
+    },
+    {
+     "rule": "Load and validate all configuration at startup, into one typed struct.",
+     "why": "A missing variable should stop the deploy, not the first request that needs it an hour later."
+    },
+    {
+     "rule": "Expose separate liveness and readiness endpoints.",
+     "why": "Liveness says the process is not stuck. Readiness says it can serve, and should start failing as soon as shutdown begins so the load balancer stops sending traffic."
+    },
+    {
+     "rule": "Log panics through tracing and decide what a panic does.",
+     "why": "By default a panic in a spawned task kills that task quietly. Install a panic hook that logs. For a service where a broken invariant must not linger, `panic = \"abort\"` lets the orchestrator restart a clean process."
+    },
+    {
+     "rule": "Ship a small image that runs as non-root.",
+     "why": "A static musl binary on `distroless/static:nonroot` is a few megabytes, with no shell and no package manager to exploit. It keeps CA certificates, which `scratch` lacks. Use rustls so you need no OpenSSL.",
+     "lang": "bash",
+     "good": "FROM gcr.io/distroless/static-debian12:nonroot\nCOPY --from=builder /app/target/x86_64-unknown-linux-musl/release/server /server\nENTRYPOINT [\"/server\"]"
+    },
+    {
+     "rule": "Tell tokio how many CPUs the container really has.",
+     "why": "A runtime that starts 64 workers inside a 2-CPU limit spends its time being throttled. Recent Rust versions read cgroup limits. Set `worker_threads` explicitly if latency looks odd under a CPU quota."
+    }
+   ],
+   "anti": [
+    [
+     "`println!` as logging",
+     "No levels, no fields, no context, and it blocks on stdout.",
+     "`tracing`."
+    ],
+    [
+     "A subscriber installed inside a library",
+     "Conflicts with the application's, or silently drops events.",
+     "Only `main` installs."
+    ],
+    [
+     "Secrets in `#[derive(Debug)]` structs",
+     "The first debug log of the config leaks them.",
+     "`SecretString`."
+    ],
+    [
+     "High-cardinality metric labels",
+     "Memory blow-up in the metrics backend and a large bill.",
+     "Bounded labels."
+    ],
+    [
+     "Shutdown that waits forever",
+     "One stuck task holds the deploy until the kill signal.",
+     "A timeout around the drain."
+    ],
+    [
+     "Running as root with a full OS image",
+     "A larger attack surface and a slower pull, for nothing.",
+     "Distroless, non-root."
+    ]
+   ],
+   "decisions": [
+    [
+     "`tracing` or `log`?",
+     "`tracing`. It understands spans across `.await` and still collects records from crates that use `log`."
+    ],
+    [
+     "Prometheus or OpenTelemetry for metrics?",
+     "The `metrics` crate with the Prometheus exporter when Prometheus scrapes you. OpenTelemetry when one pipeline must carry traces, metrics and logs."
+    ],
+    [
+     "glibc or musl?",
+     "musl for a static binary and the smallest image. Its allocator is slow under threads, so pair it with `mimalloc` or `jemalloc`. glibc on `distroless/cc` when a dependency needs it."
+    ],
+    [
+     "How do I find a stuck task?",
+     "`tokio-console` in staging. It needs a special build flag, so keep it behind a feature that is off in release."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "tracing",
+     "v": "default",
+     "use": "Structured events and spans."
+    },
+    {
+     "name": "tracing-subscriber",
+     "v": "default",
+     "use": "Formats, filters and layers for tracing output."
+    },
+    {
+     "name": "tracing-opentelemetry",
+     "v": "alt",
+     "use": "Sends tracing spans to OpenTelemetry."
+    },
+    {
+     "name": "opentelemetry",
+     "v": "alt",
+     "use": "The OpenTelemetry API. Use with `opentelemetry_sdk` and `opentelemetry-otlp`.",
+     "note": "Pin all the OTel crates to matching versions."
+    },
+    {
+     "name": "metrics",
+     "v": "default",
+     "use": "Metrics facade: `counter!`, `gauge!`, `histogram!`."
+    },
+    {
+     "name": "metrics-exporter-prometheus",
+     "v": "default",
+     "use": "Prometheus endpoint for the `metrics` facade."
+    },
+    {
+     "name": "secrecy",
+     "v": "default",
+     "use": "Secret wrappers that redact and zero themselves."
+    },
+    {
+     "name": "tokio-util",
+     "v": "default",
+     "use": "`CancellationToken` and `TaskTracker` for shutdown."
+    },
+    {
+     "name": "sentry",
+     "v": "alt",
+     "use": "Error and panic reporting to Sentry."
+    },
+    {
+     "name": "console-subscriber",
+     "v": "niche",
+     "use": "Feeds `tokio-console` with live task data."
+    },
+    {
+     "name": "pprof",
+     "v": "niche",
+     "use": "CPU profiles from a running service."
+    },
+    {
+     "name": "tracing-appender",
+     "v": "niche",
+     "use": "Non-blocking log files. Containers should log to stdout."
+    }
+   ]
+  },
+  {
+   "id": "language",
+   "title": "The language in late 2026",
+   "short": "Rust in 2026",
+   "group": "Shipping",
+   "thesis": "Use stable Rust and the 2024 edition. Most of what older tutorials worked around with crates and macros is now in the language.",
+   "intro": [
+    "Advice written in 2021 told you to add `lazy_static`, `async-trait` and `once_cell`, and to nest three `if let` blocks. All four habits are out of date. The language absorbed them.",
+    "So when you read older code or older answers, translate. The list below is what changed and what to write now. One honest caveat: the researchers behind this handbook disagreed about the exact current stable version, so check `rustc --version` and the release notes for anything newer."
+   ],
+   "principles": [
+    [
+     "Stay on stable.",
+     "Nightly features change or disappear. Production code that needs nightly has a permanent maintenance cost."
+    ],
+    [
+     "Use the newest edition for new crates.",
+     "Editions are opt-in per crate and mix freely, so one crate can move without the others. `cargo fix --edition` does most of the migration."
+    ],
+    [
+     "Prefer std to a crate when std has it.",
+     "Fewer dependencies, no version skew, and it will be maintained as long as Rust is."
+    ]
+   ],
+   "rules": [
+    {
+     "rule": "Set `edition = \"2024\"` in new crates.",
+     "why": "It makes `unsafe` requirements explicit in `extern` blocks and attributes, tightens the lifetime of temporaries in `if let`, makes `std::env::set_var` unsafe (it was never thread-safe), and enables let chains."
+    },
+    {
+     "rule": "Write `async fn` in traits directly, and use async closures.",
+     "why": "Async functions in traits have been stable since 1.75, and async closures (`async || {}` with the `AsyncFn` traits) since 1.85. Keep `async-trait` only for `dyn Trait`.",
+     "bad": "#[async_trait]\ntrait Store {\n    async fn get(&self, key: &str) -> Option<Bytes>;\n}",
+     "good": "trait Store {\n    fn get(&self, key: &str) -> impl Future<Output = Option<Bytes>> + Send;\n}\n// in a private trait, plain `async fn get(...)` is fine"
+    },
+    {
+     "rule": "Replace `lazy_static!` and `once_cell` with `LazyLock` and `OnceLock`.",
+     "why": "Both are in std (1.80 and 1.70), with the same behaviour and no dependency."
+    },
+    {
+     "rule": "Use `#[expect]` instead of `#[allow]`.",
+     "why": "Stable since 1.81. It suppresses a lint and warns you when the lint no longer fires, so suppressions do not outlive their reason.",
+     "good": "#[expect(clippy::too_many_arguments, reason = \"mirrors the C API one to one\")]\nfn configure(a: u8, b: u8, c: u8, d: u8, e: u8, f: u8, g: u8, h: u8) {}"
+    },
+    {
+     "rule": "Use `let ... else` and let chains for control flow.",
+     "why": "`let else` (1.65) handles the failure case and keeps going. Let chains (1.88, 2024 edition) combine patterns and conditions in one `if`."
+    },
+    {
+     "rule": "Return `impl Trait` freely, including from trait methods.",
+     "why": "Return-position `impl Trait` in traits is stable, so an iterator-returning trait method needs no `Box<dyn Iterator>`."
+    },
+    {
+     "rule": "Use `&raw const` and `&raw mut` for pointers to places you must not reference.",
+     "why": "They create a raw pointer without an intermediate reference, which matters for packed fields and statics. They replace the `addr_of!` macros."
+    },
+    {
+     "rule": "Keep `rust-analyzer`, `clippy` and `rustfmt` on, and pin the toolchain.",
+     "why": "A `rust-toolchain.toml` in the repository gives every developer and CI job the same compiler and components.",
+     "lang": "ini",
+     "good": "# rust-toolchain.toml\n[toolchain]\nchannel = \"stable\"\ncomponents = [\"clippy\", \"rustfmt\", \"rust-analyzer\"]"
+    }
+   ],
+   "anti": [
+    [
+     "Following a 2019 tutorial line by line",
+     "`failure`, `error-chain`, `lazy_static`, `structopt` and `async-std` are all retired or replaced.",
+     "Check the crate's status and this chapter first."
+    ],
+    [
+     "Depending on nightly for convenience",
+     "Your build breaks on someone else's schedule.",
+     "Stable, and a crate or a few more lines."
+    ],
+    [
+     "Waiting for a feature that is still unstable",
+     "Generators, specialisation, async drop and `std::simd` have been close for years.",
+     "Design with what is stable today."
+    ],
+    [
+     "`async-trait` on every trait",
+     "An allocation per call that most traits no longer need.",
+     "Native async in traits."
+    ]
+   ],
+   "decisions": [
+    [
+     "What is still unstable that I might expect?",
+     "Async iterators and `gen` blocks, async drop, specialisation, `std::simd`, return type notation and most of const generic expressions. Use `futures::Stream`, explicit cleanup and the `wide` crate in their place."
+    ],
+    [
+     "How do I learn Rust properly?",
+     "The Rust Book, then Rustlings for practice, then build something real. Read Rust for Rustaceans and Effective Rust once you have shipped something."
+    ],
+    [
+     "Which style guides are authoritative?",
+     "The Rust API Guidelines for library design, Rust Design Patterns for idioms, the Rust Performance Book for speed, the Rustonomicon for unsafe, and Microsoft's Pragmatic Rust Guidelines for large codebases."
+    ],
+    [
+     "Where do I find a good crate for X?",
+     "blessed.rs for a curated list, lib.rs for search with maintenance signals, and the crate's own repository for the truth."
+    ]
+   ],
+   "crates": [
+    {
+     "name": "rustup",
+     "v": "default",
+     "use": "Installs and switches toolchains."
+    },
+    {
+     "name": "rust-analyzer",
+     "v": "default",
+     "use": "The language server for editors."
+    },
+    {
+     "name": "structopt",
+     "v": "avoid",
+     "use": "Old derive for arguments.",
+     "note": "Merged into clap's derive API."
+    },
+    {
+     "name": "ureq",
+     "v": "alt",
+     "use": "Small blocking HTTP client for programs with no async runtime."
+    },
+    {
+     "name": "bpaf",
+     "v": "niche",
+     "use": "Argument parser that compiles faster than clap."
+    }
+   ]
+  }
+ ],
+ "stacks": [
+  {
+   "label": "HTTP API",
+   "pick": [
+    [
+     "Runtime",
+     "tokio",
+     "Everything else assumes it."
+    ],
+    [
+     "Framework",
+     "axum + tower-http",
+     "Typed extractors, and middleware shared with the whole tower ecosystem."
+    ],
+    [
+     "Database",
+     "sqlx",
+     "Real SQL, checked against your schema at build time."
+    ],
+    [
+     "Serialisation",
+     "serde + serde_json",
+     "The standard every crate integrates with."
+    ],
+    [
+     "Errors",
+     "thiserror + anyhow",
+     "Typed in the domain, contextual at the top."
+    ],
+    [
+     "Outbound HTTP",
+     "reqwest",
+     "One shared client with a timeout."
+    ],
+    [
+     "Telemetry",
+     "tracing + metrics",
+     "Spans with fields, and bounded-label metrics."
+    ],
+    [
+     "API docs",
+     "utoipa",
+     "OpenAPI generated from the handlers."
+    ],
+    [
+     "Tests",
+     "nextest + testcontainers",
+     "Fast runs against a real Postgres."
+    ]
+   ]
+  },
+  {
+   "label": "CLI tool",
+   "pick": [
+    [
+     "Arguments",
+     "clap (derive)",
+     "Help, validation and completions from one struct."
+    ],
+    [
+     "Errors",
+     "anyhow",
+     "Readable chains printed once in `main`."
+    ],
+    [
+     "Output",
+     "anstream + indicatif",
+     "Colour and progress that turn off in pipes."
+    ],
+    [
+     "Config",
+     "serde + toml",
+     "One typed struct. Flags beat environment beats file."
+    ],
+    [
+     "HTTP",
+     "ureq or reqwest",
+     "`ureq` if you have no other reason for an async runtime."
+    ],
+    [
+     "Tests",
+     "assert_cmd + insta",
+     "Run the real binary and snapshot what it prints."
+    ],
+    [
+     "Release",
+     "cargo-dist",
+     "Binaries and installers for every platform from CI."
+    ]
+   ]
+  },
+  {
+   "label": "Terminal UI",
+   "pick": [
+    [
+     "Rendering",
+     "ratatui",
+     "The maintained TUI library, with a large widget set."
+    ],
+    [
+     "Terminal",
+     "crossterm",
+     "Works on Linux, macOS and Windows."
+    ],
+    [
+     "Background work",
+     "tokio or threads + channels",
+     "Keeps the draw loop responsive."
+    ],
+    [
+     "Errors",
+     "color-eyre",
+     "Readable reports after the terminal is restored."
+    ]
+   ]
+  },
+  {
+   "label": "Desktop app",
+   "pick": [
+    [
+     "Web UI skills",
+     "tauri",
+     "Small binaries, system web view, Rust back end."
+    ],
+    [
+     "Pure Rust, tools",
+     "egui + eframe",
+     "A working UI in an afternoon."
+    ],
+    [
+     "Polished or embedded",
+     "slint",
+     "Declarative UI with a designer. Check the licence."
+    ],
+    [
+     "Cross-platform incl. web",
+     "dioxus",
+     "One React-style codebase."
+    ],
+    [
+     "Logic",
+     "a UI-free crate",
+     "The same code serves the GUI, the CLI and the tests."
+    ]
+   ]
+  },
+  {
+   "label": "Game or 3D",
+   "pick": [
+    [
+     "Engine",
+     "bevy",
+     "ECS, renderer, assets, input and audio together."
+    ],
+    [
+     "Custom renderer",
+     "wgpu + winit",
+     "One GPU API over Vulkan, Metal, DX12 and WebGPU."
+    ],
+    [
+     "Math",
+     "glam",
+     "What the graphics ecosystem uses."
+    ],
+    [
+     "Physics",
+     "avian or rapier",
+     "Avian inside Bevy, Rapier elsewhere."
+    ],
+    [
+     "Tool UI",
+     "egui",
+     "Debug panels and editors."
+    ],
+    [
+     "Audio",
+     "rodio or kira",
+     "Simple playback, or game audio with mixing."
+    ]
+   ]
+  },
+  {
+   "label": "Web front end",
+   "pick": [
+    [
+     "Framework",
+     "leptos",
+     "Fine-grained reactivity with server rendering."
+    ],
+    [
+     "Build",
+     "trunk or cargo-leptos",
+     "Runs the wasm tooling and bundles assets."
+    ],
+    [
+     "JS interop",
+     "wasm-bindgen + web-sys",
+     "Typed browser APIs."
+    ],
+    [
+     "Data across the boundary",
+     "serde-wasm-bindgen",
+     "No JSON round trip."
+    ],
+    [
+     "Size",
+     "wasm-opt + twiggy",
+     "Shrink, then see what is left."
+    ]
+   ]
+  },
+  {
+   "label": "Data pipeline",
+   "pick": [
+    [
+     "DataFrames",
+     "polars",
+     "Lazy, parallel queries."
+    ],
+    [
+     "SQL engine",
+     "datafusion",
+     "Embeddable query engine on Arrow."
+    ],
+    [
+     "Files",
+     "arrow + parquet",
+     "Columnar in memory and on disk."
+    ],
+    [
+     "Object storage",
+     "object_store",
+     "S3, GCS and Azure behind one API."
+    ],
+    [
+     "Messaging",
+     "rdkafka / async-nats",
+     "The established broker clients."
+    ],
+    [
+     "CPU parallelism",
+     "rayon",
+     "`par_iter` across all cores."
+    ]
+   ]
+  },
+  {
+   "label": "Embedded",
+   "pick": [
+    [
+     "Scheduling",
+     "embassy",
+     "Async tasks, timers and drivers without an RTOS."
+    ],
+    [
+     "Hardware traits",
+     "embedded-hal 1.0",
+     "Drivers that run on any chip."
+    ],
+    [
+     "Collections",
+     "heapless",
+     "Fixed capacity, no heap."
+    ],
+    [
+     "Logging",
+     "defmt + defmt-rtt",
+     "Tiny log frames, formatted on the host."
+    ],
+    [
+     "Flash and debug",
+     "probe-rs",
+     "`cargo run` flashes and streams logs."
+    ],
+    [
+     "Panics",
+     "panic-probe",
+     "Reports through the debug probe."
+    ]
+   ]
+  },
+  {
+   "label": "Library crate",
+   "pick": [
+    [
+     "Errors",
+     "thiserror",
+     "A typed, non-exhaustive enum."
+    ],
+    [
+     "API checks",
+     "cargo-semver-checks",
+     "Catches breaking changes before publishing."
+    ],
+    [
+     "Features",
+     "cargo-hack",
+     "Tests every feature on its own."
+    ],
+    [
+     "Docs",
+     "rustdoc + doctests",
+     "Examples that are compiled and run."
+    ],
+    [
+     "Release",
+     "release-plz",
+     "Changelog and publishing from CI."
+    ],
+    [
+     "Dependencies",
+     "as few as possible",
+     "Each one is passed on to every user."
+    ]
+   ]
+  },
+  {
+   "label": "FFI and bindings",
+   "pick": [
+    [
+     "Call C",
+     "bindgen",
+     "Declarations generated from the header."
+    ],
+    [
+     "Be called from C",
+     "cbindgen",
+     "A header generated from your Rust."
+    ],
+    [
+     "C++",
+     "cxx",
+     "A checked bridge in both directions."
+    ],
+    [
+     "Python",
+     "pyo3 + maturin",
+     "Native modules published as wheels."
+    ],
+    [
+     "Node.js",
+     "napi-rs",
+     "Addons with TypeScript types."
+    ],
+    [
+     "Swift and Kotlin",
+     "uniffi",
+     "One interface definition, many languages."
+    ]
+   ]
+  }
+ ],
+ "top": [
+  [
+   "Decide who owns each value before you write the code.",
+   "Borrow in parameters, own in structs. Most borrow checker errors are this question left unanswered."
+  ],
+  [
+   "Put the rules about your data into types.",
+   "A newtype with a private field and a checked constructor is validated once. A `String` is validated wherever someone remembers."
+  ],
+  [
+   "Libraries return typed errors. Applications add context and report once.",
+   "`thiserror` where code reacts, `anyhow` where a person reads. Panics are for bugs."
+  ],
+  [
+   "Never block an async worker, and never hold a lock across `.await`.",
+   "Blocking calls go to `spawn_blocking`, CPU work goes to rayon, and guards are dropped before you wait."
+  ],
+  [
+   "Bound every queue, buffer and length.",
+   "Unbounded channels and unchecked length fields are how a slow consumer or one hostile packet takes the process down."
+  ],
+  [
+   "Write a function before a generic, a generic before a trait, a trait before a macro.",
+   "Stop at the first one that works. Each step up costs readers and compile time."
+  ],
+  [
+   "Measure before you optimise.",
+   "Profile a release build, fix the top entry, measure again. The usual culprit is allocation in a hot loop."
+  ],
+  [
+   "Keep `unsafe` small, and write down why it is sound.",
+   "A `// SAFETY:` comment on every block, a safe API around it, and Miri in CI."
+  ],
+  [
+   "Declare versions and lints once, at the workspace root.",
+   "Then enforce them: `fmt`, `clippy -D warnings`, tests and `cargo deny` on every pull request."
+  ],
+  [
+   "Clone, `Arc<Mutex>` and `dyn` are fine with a reason.",
+   "They are a problem only as a reflex. If you cannot say why one is there, restructure."
+  ]
+ ],
+ "checklist": [
+  [
+   "Design",
+   [
+    "Every value has one clear owner, and structs own their data.",
+    "Parameters take `&str`, `&[T]` and `&T`, not references to owned containers.",
+    "IDs, units and validated values are newtypes. No `bool` or stringly typed parameters.",
+    "States are enums. No combination of fields can represent nonsense.",
+    "Each `clone()`, `Arc`, `Mutex` and `dyn` has a reason you can state."
+   ]
+  ],
+  [
+   "Errors",
+   [
+    "No `unwrap()` on anything the outside world controls. Each `expect()` states its invariant.",
+    "Library errors are typed enums. Application errors carry context at each layer.",
+    "Every error is logged or reported exactly once.",
+    "No `Result` is discarded without a comment."
+   ]
+  ],
+  [
+   "Async and concurrency",
+   [
+    "No blocking call or long computation runs on an async worker.",
+    "No lock guard is held across an `.await`.",
+    "Every channel and concurrent stream has a bound.",
+    "Every spawned task has a handle, and shutdown waits for it with a deadline.",
+    "Every outbound call has a timeout.",
+    "Each `select!` branch is cancel-safe."
+   ]
+  ],
+  [
+   "Safety and security",
+   [
+    "Each `unsafe` block is minimal and has a `// SAFETY:` comment.",
+    "Lengths and sizes from untrusted input are checked against a maximum.",
+    "SQL uses bound parameters only.",
+    "Secrets are wrapped, never logged, and compared in constant time.",
+    "TLS verification is on everywhere."
+   ]
+  ],
+  [
+   "Tests and tooling",
+   [
+    "New logic has a test that fails without it.",
+    "Parsers and codecs have a round-trip property test or a fuzz target.",
+    "`cargo fmt --check` and `cargo clippy -- -D warnings` pass.",
+    "`cargo deny check` passes and `Cargo.lock` is committed.",
+    "New dependencies were checked for maintenance and size.",
+    "Public API changes were run through `cargo-semver-checks`."
+   ]
+  ],
+  [
+   "Production",
+   [
+    "Functions on the request path are instrumented, with secrets skipped.",
+    "Metric labels come from a small fixed set.",
+    "Configuration is validated at startup.",
+    "The service handles SIGTERM and drains."
+   ]
+  ]
+ ],
+ "deciders": {
+  "pointer": {
+   "title": "Which pointer do I need?",
+   "start": "a",
+   "nodes": {
+    "a": {
+     "q": "How many owners does the value have?",
+     "options": [
+      {
+       "label": "One",
+       "next": "one"
+      },
+      {
+       "label": "Several",
+       "next": "many"
+      }
+     ]
+    },
+    "one": {
+     "q": "What do you need from it?",
+     "options": [
+      {
+       "label": "Just hold it",
+       "next": "T"
+      },
+      {
+       "label": "Look at it for a while",
+       "next": "ref"
+      },
+      {
+       "label": "It is recursive, huge or a trait object",
+       "next": "box"
+      },
+      {
+       "label": "Sometimes borrowed, sometimes owned",
+       "next": "cow"
+      }
+     ]
+    },
+    "T": {
+     "answer": "T",
+     "why": "Keep it as a plain value on the stack or inside its parent struct. No pointer is the fastest pointer."
+    },
+    "ref": {
+     "answer": "&T or &mut T",
+     "why": "Borrow it. Take `&str` and `&[T]` in function arguments rather than `&String` and `&Vec<T>`, so callers can pass any view."
+    },
+    "box": {
+     "answer": "Box<T>",
+     "why": "One owner, value on the heap. Use it for recursive types, for `Box<dyn Trait>`, and to keep a large variant from bloating an enum."
+    },
+    "cow": {
+     "answer": "Cow<'a, T>",
+     "why": "Borrow in the common case and allocate only when you must change the data. A good return type for functions that usually pass input through untouched."
+    },
+    "many": {
+     "q": "Do the owners live on different threads or tasks?",
+     "options": [
+      {
+       "label": "No, one thread",
+       "next": "st"
+      },
+      {
+       "label": "Yes",
+       "next": "mt"
+      }
+     ]
+    },
+    "st": {
+     "q": "Do the owners need to change it?",
+     "options": [
+      {
+       "label": "No",
+       "next": "rc"
+      },
+      {
+       "label": "Yes",
+       "next": "rcref"
+      }
+     ]
+    },
+    "rc": {
+     "answer": "Rc<T>",
+     "why": "Shared read-only ownership on one thread. Use `Weak` for back-pointers so cycles do not leak."
+    },
+    "rcref": {
+     "answer": "Rc<RefCell<T>>",
+     "why": "It works, but the borrow check moves to run time and a mistake is a panic. First ask whether one owner plus indices would do: for graphs and trees, store nodes in a `Vec` or `slotmap` and link them by index."
+    },
+    "mt": {
+     "q": "How is it changed?",
+     "options": [
+      {
+       "label": "Never",
+       "next": "arc"
+      },
+      {
+       "label": "A counter or flag",
+       "next": "atomic"
+      },
+      {
+       "label": "Short updates",
+       "next": "mutex"
+      },
+      {
+       "label": "Read often, replaced rarely",
+       "next": "swap"
+      },
+      {
+       "label": "Long work that awaits",
+       "next": "actor"
+      }
+     ]
+    },
+    "arc": {
+     "answer": "Arc<T>",
+     "why": "Shared read-only ownership across threads. Cloning an `Arc` copies a pointer and bumps a counter. It does not copy the data."
+    },
+    "atomic": {
+     "answer": "AtomicU64 / AtomicBool",
+     "why": "A single number or flag needs no lock. Use `Ordering::Relaxed` for plain counters and think harder only when one atomic guards other data."
+    },
+    "mutex": {
+     "answer": "Arc<Mutex<T>>",
+     "why": "Use `std::sync::Mutex` and keep the lock for a few lines. Never hold it across an `.await`. Reach for `tokio::sync::Mutex` only when you truly must hold a lock while awaiting."
+    },
+    "swap": {
+     "answer": "Arc<RwLock<T>> or ArcSwap<T>",
+     "why": "For config and routing tables that are read on every request and replaced now and then, `arc-swap` gives lock-free reads. `RwLock` is fine when writes are rare and short."
+    },
+    "actor": {
+     "answer": "One owner task + a channel",
+     "why": "Give the state to a single task and send it messages over a bounded `mpsc` channel. No lock is held across an await because there is no lock."
+    }
+   }
+  },
+  "error": {
+   "title": "Which error type do I return?",
+   "start": "a",
+   "nodes": {
+    "a": {
+     "q": "Who deals with this failure?",
+     "options": [
+      {
+       "label": "Calling code that must react to each case",
+       "next": "enum"
+      },
+      {
+       "label": "A person reading a log or terminal",
+       "next": "anyhow"
+      },
+      {
+       "label": "Nobody. It means my code has a bug",
+       "next": "panic"
+      },
+      {
+       "label": "It is not a failure, the value is just missing",
+       "next": "opt"
+      }
+     ]
+    },
+    "enum": {
+     "answer": "enum Error + thiserror",
+     "why": "Libraries and domain crates return a typed enum so callers can `match` on it. Keep variants about what went wrong for the caller, not about which dependency you used."
+    },
+    "anyhow": {
+     "answer": "anyhow::Result<T> + .context()",
+     "why": "Application code mostly reports errors rather than handling them. Add one line of context at each layer so the final message reads like a story of what the program was trying to do."
+    },
+    "panic": {
+     "answer": "panic: expect(\"why this cannot fail\")",
+     "why": "A broken invariant is a bug, not an error. Panic with a message that states the invariant. Do not turn bugs into `Result`s that every caller must pretend to handle."
+    },
+    "opt": {
+     "answer": "Option<T>",
+     "why": "Absence is not an error. Return `Option` and let the caller decide whether missing is a problem, with `.ok_or(...)` or `.context(...)`."
+    }
+   }
+  },
+  "conc": {
+   "title": "Async, threads or rayon?",
+   "start": "a",
+   "nodes": {
+    "a": {
+     "q": "What does the work spend its time waiting on?",
+     "options": [
+      {
+       "label": "Network or disk, many things at once",
+       "next": "tokio"
+      },
+      {
+       "label": "The CPU",
+       "next": "cpu"
+      },
+      {
+       "label": "Both, in one server",
+       "next": "both"
+      },
+      {
+       "label": "A few calls in a script or CLI",
+       "next": "sync"
+      }
+     ]
+    },
+    "tokio": {
+     "answer": "async on tokio",
+     "why": "Async exists to hold thousands of waiting connections cheaply. Tokio is the runtime the ecosystem assumes, so choosing it means every library works."
+    },
+    "cpu": {
+     "q": "Can the data be split into independent pieces?",
+     "options": [
+      {
+       "label": "Yes, it is a collection",
+       "next": "rayon"
+      },
+      {
+       "label": "No, it is a few long jobs",
+       "next": "threads"
+      }
+     ]
+    },
+    "rayon": {
+     "answer": "rayon: .par_iter()",
+     "why": "Change `.iter()` to `.par_iter()` and rayon spreads the work over all cores with work stealing. Async would add cost here and no speed."
+    },
+    "threads": {
+     "answer": "std::thread::scope + channels",
+     "why": "Plain threads are the right tool for a handful of long-running jobs. Scoped threads can borrow from the stack, so you often need no `Arc`."
+    },
+    "both": {
+     "answer": "tokio + spawn_blocking or rayon",
+     "why": "Keep the async workers free. Anything that runs longer than about 100 microseconds without an `.await` goes to `spawn_blocking` (blocking IO) or to rayon with a `oneshot` channel for the reply (CPU work)."
+    },
+    "sync": {
+     "answer": "Plain blocking code",
+     "why": "A runtime is not free: it costs compile time, binary size and coloured functions. A CLI that makes three requests is simpler and just as fast with blocking calls."
+    }
+   }
+  }
+ }
+}

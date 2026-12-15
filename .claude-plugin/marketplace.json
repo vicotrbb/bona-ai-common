@@ -1,0 +1,15 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "bona-ai-common",
+  "description": "Personal Claude Code skills, consolidated in one plugin.",
+  "owner": {
+    "name": "vicotrbb"
+  },
+  "plugins": [
+    {
+      "name": "bona",
+      "description": "Personal Claude Code setup: skills and the scripts they use.",
+      "source": "./"
+    }
+  ]
+}
