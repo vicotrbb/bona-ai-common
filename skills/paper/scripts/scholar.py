@@ -160,6 +160,8 @@ def get(url, accept="application/json", wait=True):
     """
     host = urllib.parse.urlsplit(url).netloc
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": accept})
+    if host == "api.openalex.org" and os.environ.get("OPENALEX_API_KEY"):
+        request.add_unredirected_header("Authorization", f"Bearer {os.environ['OPENALEX_API_KEY']}")
     for last in (False, False, True):
         with _turn(host, wait) as stamp:
             pause = SPACING.get(host, 0)
@@ -171,6 +173,9 @@ def get(url, accept="application/json", wait=True):
                     return None
                 if e.code == 429:
                     pause = COOL_OFF
+                    if (e.headers.get("Retry-After") or "").isdigit() and int(e.headers["Retry-After"]) > 120:
+                        hint = ". Set OPENALEX_API_KEY (free) for your own budget" if "openalex" in host else ""
+                        raise Unreachable(f"{host}: today's free budget is used up{hint}")
                 if e.code != 429 or last or not wait:
                     raise Unreachable(f"{host}: HTTP {e.code}")
             except OSError as e:

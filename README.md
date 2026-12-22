@@ -58,6 +58,8 @@ evals/paper-*/          ten requests that tempt a bad answer
 It needs Python 3.11 or newer, git, and TeX Live with `latexmk` and Poppler for the PDF gates. Lean is optional. macOS and
 Linux only. `search`, `cite`, `refs` and `check --release` send titles, queries and identifiers to public indexes.
 
+OpenAlex allows about 100 searches a day without a key, and one literature workflow used about 20. Set `OPENALEX_API_KEY` to a free key for more.
+
 In a headless session (`claude -p`), set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`: by default it stops a workflow after ten minutes.
 
 A clean check means the paper matches its own evidence. It does not mean the work is new, important or right.
