@@ -1,0 +1,13 @@
+bona-ai-common
+Copyright 2026 vicotrbb
+
+This product includes code and text adapted from daedalus-ai-common,
+https://github.com/Daedalus-Holdings/daedalus-ai-common (commit 9656b7a),
+Copyright Daedalus, licensed under the Apache License 2.0. Changed files:
+
+  skills/paper/scripts/scholar.py    from plugins/lab/scripts/labcore.py, indexes.py and refs.py
+  skills/paper/scripts/paper.py      the leftover-text patterns, from plugins/lab/scripts/scan_leftovers.py
+  workflows/paper-review.js          structure from plugins/lab/workflows/preflight.js
+  agents/paper-librarian.md          from plugins/lab/agents/librarian.md
+  agents/paper-skeptic.md            from plugins/lab/agents/skeptic.md
+  agents/paper-replicator.md         from plugins/lab/agents/replicator.md

@@ -1,9 +1,10 @@
 {
   "name": "bona",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Personal Claude Code setup: skills and the scripts they use.",
   "author": {
     "name": "vicotrbb"
   },
-  "repository": "https://github.com/vicotrbb/bona-ai-common"
+  "repository": "https://github.com/vicotrbb/bona-ai-common",
+  "license": "Apache-2.0"
 }

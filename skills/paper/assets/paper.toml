@@ -1,0 +1,29 @@
+# The record paper.py reads. Fill it in with the author; the agent never invents an answer here.
+title = ""
+ai_systems = []        # every AI system used for text, code, figures or analysis, e.g. ["Claude Opus 5.6"]
+outcome = ""           # at the end: answered, partial, disproved, null, not-solved, already-known or blocked
+outcome_note = ""      # for anything but "answered": what is and is not established
+
+# Copy these from the venue's own call for papers. IEEE venues contradict each other.
+[venue]
+name = ""
+url = ""
+checked = ""                      # the date you read that page
+class_options = []                # exactly as the call says, e.g. ["conference"] or ["conference", "compsoc"]
+page_limit = 0                    # whole PDF; 0 for no limit
+main_page_limit = 0               # up to \label{end-of-main-text}; 0 for no limit
+ai_statement = "Acknowledgment"   # heading of the section that must disclose AI use
+
+# "no", or "approved by NAME: reason". Anything else stops the work.
+[ethics]
+people = ""          # contact with, observation of or experiments on people, crowdwork included
+personal_data = ""   # data about identifiable people, public posts included
+dual_use = ""        # offensive security, bio or chemical design, surveillance, weapons
+licences = ""        # any dataset, model or code whose terms are missing, unclear or restrictive
+spending = ""        # paid compute, APIs or services
+
+# A person can accept one problem by the id that `check` prints in brackets.
+# [[waiver]]
+# id = "refs:ongaro2014raft"
+# by = "NAME"
+# reason = "USENIX paper without a DOI, checked on the publisher's page."
