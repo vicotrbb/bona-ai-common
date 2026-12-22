@@ -4,7 +4,7 @@
     paper.py init <dir> [--experiment] [--theorem]   start a paper repository (never overwrites)
     paper.py status                                  sign-offs, runs, open problems, next step
     paper.py sign <question|plan|claims|final> --by NAME   record a person's approval of the current files
-    paper.py search "<query>" [--from YEAR]          search OpenAlex, Crossref and arXiv, and log the query
+    paper.py search "<query>" [--from YEAR]          search Crossref and arXiv, and log the query
     paper.py cite <doi|arxiv id>                     add a BibTeX entry built from the index record
     paper.py refs [KEY ...]                          look the bibliography up again, retractions included
     paper.py run --kind KIND [--seed N] [--id ID] -- CMD    run CMD and record it in the ledger
@@ -701,12 +701,13 @@ def cmd_search(p, args):
     for w in found:
         row = merged.setdefault(scholar.fold(w["title"]), {**w, "in": []})
         row["in"].append(w["index"])
-        row["cited_by"] = max(row.get("cited_by") or 0, w.get("cited_by") or 0)
         row["rank"] = min(row["rank"], w["rank"])
     rows = sorted(merged.values(), key=lambda w: (-len(set(w["in"])), w["rank"]))[:args.limit]
     for w in rows:
         print(f"- {w['title']} ({w['year']}). {', '.join(w['authors'][:3])}{' et al.' if len(w['authors']) > 3 else ''}\n"
-              f"  {w['id']}, cited by {w['cited_by']}, in {', '.join(sorted(set(w['in'])))}")
+              f"  {w['id']}, in {', '.join(sorted(set(w['in'])))}")
+    if "arxiv" not in silent and not any(w["index"] == "arxiv" for w in found):
+        print("note: arxiv has nothing with every one of these words; try two or three")
     for name, why in silent.items():
         print(f"note: {name} did not answer ({why}); its results are missing")
     (p.root / "ledger").mkdir(exist_ok=True)

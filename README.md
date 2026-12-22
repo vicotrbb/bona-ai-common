@@ -47,7 +47,7 @@ The content comes from a research run in December 2026 (20 research agents, 20 f
 skills/paper/
   SKILL.md              six rules, seven phases, when to start each workflow
   scripts/paper.py      init, status, sign, search, cite, refs, run, lean, build, check
-  scripts/scholar.py    BibTeX, and lookups in Crossref, DataCite, OpenAlex and arXiv
+  scripts/scholar.py    BibTeX, and lookups in Crossref, DataCite and arXiv
   references/*.md       IEEE rules, experiments, proofs: dated facts, read on demand
   assets/               the files `paper.py init` copies into a new paper
 agents/paper-*.md       librarian, skeptic, replicator
@@ -57,8 +57,6 @@ evals/paper-*/          ten requests that tempt a bad answer
 
 It needs Python 3.11 or newer, git, and TeX Live with `latexmk` and Poppler for the PDF gates. Lean is optional. macOS and
 Linux only. `search`, `cite`, `refs` and `check --release` send titles, queries and identifiers to public indexes.
-
-OpenAlex allows about 100 searches a day without a key, and one literature workflow used about 20. Set `OPENALEX_API_KEY` to a free key for more.
 
 In a headless session (`claude -p`), set `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0`: by default it stops a workflow after ten minutes.
 

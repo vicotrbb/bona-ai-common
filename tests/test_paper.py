@@ -3,7 +3,7 @@
     python3 -m unittest discover tests                 everything, about half a minute
     python3 -m unittest tests.test_paper.Faults        one class
 """
-import contextlib, io, json, os, re, shutil, subprocess, sys, tempfile, unittest, urllib.error, urllib.request
+import contextlib, io, json, re, shutil, subprocess, sys, tempfile, unittest, urllib.error, urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -300,6 +300,12 @@ class Runs(Repo):
             self.run_it("--kind", "confirmatory", "--seed", seed)
         self.fails("sanity", "is the seed used?")
 
+    def test_search_says_what_it_missed(self):
+        row = {"title": "A", "year": 2020, "authors": ["B"], "id": "10.1/a", "index": "crossref", "rank": 0}
+        for silent, note in (({}, "arxiv has nothing"), ({"arxiv": "HTTP 429"}, "arxiv did not answer")):
+            with mock.patch.object(scholar, "search", lambda *a: ([dict(row)], silent)):
+                self.assertIn(note, ok(self, self.repo, "search", "q"))
+
     def test_blocked_needs_no_manuscript(self):
         edit(self.repo, "paper.toml", 'outcome = ""', 'outcome = "blocked"')
         self.assertIn("needs an outcome_note", call(self.repo, "sign", "final", "--by", "Ada")[1])
@@ -378,19 +384,6 @@ class Scholar(unittest.TestCase):
             with mock.patch.object(scholar, "COOL_OFF", 0.01), self.assertRaises(scholar.Unreachable):
                 scholar.get("https://example.org/", wait=True)
             self.assertEqual(opened.call_count, 4)
-
-    def test_openalex_budget_and_key(self):
-        spent = urllib.error.HTTPError("u", 429, "budget", {"Retry-After": "14261"}, None)
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(tempfile, "gettempdir", lambda: tmp), \
-             mock.patch.dict(os.environ, {"OPENALEX_API_KEY": "k"}), \
-             mock.patch.object(urllib.request, "urlopen", side_effect=spent) as opened:
-            with self.assertRaisesRegex(scholar.Unreachable, "OPENALEX_API_KEY"):
-                scholar.get("https://api.openalex.org/works")
-            self.assertEqual(opened.call_count, 1)
-            self.assertEqual(opened.call_args[0][0].get_header("Authorization"), "Bearer k")
-            with self.assertRaises(scholar.Unreachable):
-                scholar.get("https://export.arxiv.org/api")
-            self.assertIsNone(opened.call_args[0][0].get_header("Authorization"))
 
     def test_acm_doi_is_not_an_arxiv_id(self):
         work = {"DOI": "10.1145/3183713.3196909", "title": ["Learned Index Structures"], "type": "proceedings-article",

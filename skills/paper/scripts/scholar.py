@@ -160,8 +160,6 @@ def get(url, accept="application/json", wait=True):
     """
     host = urllib.parse.urlsplit(url).netloc
     request = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": accept})
-    if host == "api.openalex.org" and os.environ.get("OPENALEX_API_KEY"):
-        request.add_unredirected_header("Authorization", f"Bearer {os.environ['OPENALEX_API_KEY']}")
     for last in (False, False, True):
         with _turn(host, wait) as stamp:
             pause = SPACING.get(host, 0)
@@ -173,9 +171,6 @@ def get(url, accept="application/json", wait=True):
                     return None
                 if e.code == 429:
                     pause = COOL_OFF
-                    if (e.headers.get("Retry-After") or "").isdigit() and int(e.headers["Retry-After"]) > 120:
-                        hint = ". Set OPENALEX_API_KEY (free) for your own budget" if "openalex" in host else ""
-                        raise Unreachable(f"{host}: today's free budget is used up{hint}")
                 if e.code != 429 or last or not wait:
                     raise Unreachable(f"{host}: HTTP {e.code}")
             except OSError as e:
@@ -260,27 +255,11 @@ def by_arxiv(identifier):
     return found[0] if found else None
 
 
-def _openalex(url):
-    data = get_json(url) or {}
-    rows = data.get("results", [data] if data.get("title") else [])
-    return [{"index": "openalex", "id": (w.get("doi") or w.get("id") or "").removeprefix("https://doi.org/"),
-             "title": clean(w.get("title")), "year": w.get("publication_year"),
-             "updates": ["retraction"] if w.get("is_retracted") else [], "cited_by": w.get("cited_by_count"),
-             "authors": [clean((a.get("author") or {}).get("display_name")) for a in w.get("authorships") or []]}
-            for w in rows]
-
-
-OA = "https://api.openalex.org/works"
-OA_FIELDS = "select=id,doi,title,publication_year,authorships,is_retracted,cited_by_count"
-
-
 def search(query, rows=15, year_from=None):
-    """Works from OpenAlex, Crossref and arXiv, and the indexes that did not answer."""
-    since = f"&filter=from_publication_date:{year_from}-01-01" if year_from else ""
+    """Works from Crossref and arXiv, and the indexes that did not answer."""
     crossref_since = f"&filter=from-pub-date:{year_from}" if year_from else ""
     terms = "+AND+".join(f"all:{quote(w)}" for w in query.split())
     calls = {
-        "openalex": lambda: _openalex(f"{OA}?search={quote(query)}&per-page={rows}&{OA_FIELDS}{since}"),
         "crossref": lambda: [_crossref(i) for i in (get_json(
             f"https://api.crossref.org/works?query.bibliographic={quote(query)}&rows={rows}{crossref_since}")
             or {"message": {"items": []}})["message"]["items"]],
@@ -341,8 +320,6 @@ def resolve(entry):
                         [f"{len(confirmed)} of 2 indexes agree; add a DOI or arXiv id"]}
             notes = []
         updates = {u for w in confirmed for u in w["updates"]}
-        if doi:
-            updates |= {u for w in _openalex(f"{OA}/doi:{quote(doi)}?{OA_FIELDS}") for u in w["updates"]}
     except Unreachable as e:
         return {**record, "status": "unreachable", "notes": [str(e)]}
     status = "mismatch" if notes else "verified"

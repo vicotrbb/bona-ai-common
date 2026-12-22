@@ -56,7 +56,7 @@ how many agents it uses. If you loaded this skill without being asked for it, as
 
 - **`bona:paper-literature`**, five agents, args
   `{"repo": "<absolute path>", "script": "${CLAUDE_SKILL_DIR}/scripts/paper.py", "question": "..."}`.
-  Its queries go to OpenAlex, Crossref, arXiv and web search, so say that before the first search if
+  Its queries go to web search, Crossref and arXiv, so say that before the first search if
   the idea is confidential.
 - **`bona:paper-review`**, up to eight agents, args
   `{"repo": "<absolute path>", "script": "${CLAUDE_SKILL_DIR}/scripts/paper.py"}`. It reruns results, so for
