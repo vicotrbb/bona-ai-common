@@ -1,0 +1,10 @@
+
+# Signed with PLAN.md. Any change here, in a scorer or in a data file, makes the plan sign-off stale.
+[experiment]
+scorer = []          # files that compute the metrics; the experiment code must not edit them
+data = []            # input files that must exist and must not change
+metrics = []         # keys each run writes to $PAPER_OUT/metrics.json, e.g. ["hit_ratio"]
+comparisons = []     # names of every comparison the paper will report, e.g. ["ours-vs-lru"]
+planned_runs = 0     # confirmatory runs in total, all systems and seeds together
+timeout_seconds = 3600
+min_seconds = 0      # a run faster than this is suspicious

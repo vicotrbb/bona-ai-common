@@ -1,0 +1,27 @@
+# Every sentence a reader would repeat, and what it rests on.
+# kind:   measured, formal (checked by Lean), informal (pen and paper), cited, conjecture
+# status: confirmatory or exploratory, for measured claims
+#
+# [[claim]]
+# id = "hit-ratio"
+# text = "HashFlow reaches a higher hit ratio than LRU on the Twitter trace."
+# kind = "measured"
+# status = "confirmatory"
+# comparison = "ours-vs-lru"        # a name from [experiment] comparisons
+# stats = { n = 10, effect = "+1.9 points", interval = "95% bootstrap CI", test = "paired bootstrap", correction = "Holm over 4" }
+# [claim.values]                    # each becomes a LaTeX macro: write \HitOurs{} in the paper
+# HitOurs = { file = "results/summary/metrics.json", key = "twitter.ours.mean", scale = 100, format = ".1f" }
+#
+# [[claim]]
+# id = "colour-bound"
+# text = "Every connected graph with maximum degree d >= 3 gets at most d + 1 colours."
+# kind = "formal"
+# lean = "Paper.colour_bound"       # for kind = "informal": checked_by = "NAME", review = "proofs/review-t1.md"
+# module = "Paper"
+#
+# [[cite]]                          # at least one for every \cite key
+# key = "kraska2018case"
+# supports = "Learned models can replace B-trees for read-only range lookups."
+# quote = "the exact words in the source"
+# where = "Sec. 3.2"
+# source = "sources/kraska.txt"     # optional: the quote is then checked against this file
